@@ -1,0 +1,487 @@
+const { Plugin, ItemView, PluginSettingTab, Setting, Notice, TFile, normalizePath, parseYaml } = require('obsidian');
+const fs = require('node:fs/promises');
+const path = require('node:path');
+const { spawn } = require('node:child_process');
+const { randomUUID, createHash } = require('node:crypto');
+const { defaults, normalizeOptions, buildCopyPrompt, parseCopyItems, buildImagePrompt, stripPngMetadata, scheduleDue, resolveOutputFolder, taskFolderName, imageFileStem } = require('./workflow');
+const VIEW = 'gpt-web-batch-images';
+const { fields: databaseFields, databasePath, readFields, renderNote, renderDatabase, applyLiveFields } = require('./database');
+
+module.exports = class GptWebBatchImages extends Plugin {
+  async onload() {
+    this.state = { options: { ...defaults }, templates: [], schedules: [], queue: [],
+      chromePath: 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe', ...await this.loadData() };
+    delete this.state.nodePath;
+    this.state.options = normalizeOptions(this.state.options);
+    this.state.preferredOutputFolder ??= this.state.options.outputFolder;
+    if (this.state.selectedTemplateId === undefined) this.state.selectedTemplateId = this.state.templates.find(template =>
+      template.options.title === this.state.options.title && JSON.stringify(template.options.notePaths) === JSON.stringify(this.state.options.notePaths))?.id || '';
+    this.paused = true;
+    for (const job of this.state.queue) {
+      if (['running', 'queued'].includes(job.status)) { job.status = 'interrupted'; job.error = '插件重新载入，未自动重发；请检查 ChatGPT 和下载文件后再重试'; }
+    }
+    await this.persist();
+    this.registerView(VIEW, leaf => new ImageView(leaf, this));
+    this.addRibbonIcon('image-plus', 'GPT网页批量生图', () => this.open());
+    this.addCommand({ id: 'open', name: '打开批量生图面板', callback: () => this.open() });
+    this.addCommand({ id: 'open-database', name: '打开 GPT生图数据库表格', callback: () => this.openDatabase() });
+    this.addCommand({ id: 'use-note', name: '用当前笔记制作图文', callback: async () => {
+      const file = this.app.workspace.getActiveFile();
+      if (file?.extension === 'md') { this.state.options.notePaths = [file.path]; await this.persist(); }
+      await this.open(); this.refresh();
+    } });
+    this.addSettingTab(new ImageSettings(this.app, this));
+    this.addCommand({ id: 'import-templates', name: '导入 Notion 生图工作流模板', callback: () => this.importTemplates().catch(error => new Notice(error.message)) });
+    if (!this.state.importedNotionTemplates) {
+      try { await this.importTemplates(); }
+      catch (error) { new Notice(`插件已加载；Notion 模板尚未导入：${error.message}`, 10000); }
+    }
+    await this.ensureDatabase();
+    this.registerInterval(window.setInterval(() => this.tick().catch(error => new Notice(error.message)), 15000));
+  }
+  onunload() { this.stopped = true; this.child?.kill(); }
+  async persist() { await this.saveData(this.state); }
+  refresh() { this.app.workspace.getLeavesOfType(VIEW).forEach(leaf => { if (typeof leaf.view.render === 'function') leaf.view.render(); }); }
+  async open() {
+    let leaf = this.app.workspace.getLeavesOfType(VIEW)[0];
+    if (!leaf) { leaf = this.app.workspace.getLeaf('tab'); await leaf.setViewState({ type: VIEW, active: true }); }
+    else if (typeof leaf.view.render !== 'function') { await leaf.setViewState({ type: 'empty' }); await leaf.setViewState({ type: VIEW, active: true }); }
+    this.app.workspace.revealLeaf(leaf);
+  }
+  root() { return this.app.vault.adapter.getBasePath(); }
+  async pickOutputFolder() {
+    const { dialog, getCurrentWindow } = require('@electron/remote');
+    const result = await dialog.showOpenDialog(getCurrentWindow(), {
+      title: '选择生图输出文件夹',
+      defaultPath: resolveOutputFolder(this.root(), this.state.options.outputFolder),
+      properties: ['openDirectory', 'createDirectory'],
+    });
+    if (result.canceled || !result.filePaths[0]) return;
+    this.state.options.outputFolder = result.filePaths[0];
+    this.state.preferredOutputFolder = result.filePaths[0];
+    await this.persist(); this.refresh();
+  }
+  async openDatabase() {
+    await this.ensureDatabase();
+    const file = this.app.vault.getAbstractFileByPath(databasePath);
+    await this.app.workspace.getLeaf('tab').openFile(file);
+  }
+  async ensureDatabase() {
+    const folder = 'GPT网页批量生图/工作流模板';
+    for (const dir of ['GPT网页批量生图', folder]) if (!this.app.vault.getAbstractFileByPath(dir)) await this.app.vault.createFolder(dir);
+    if (!this.state.databaseVersion) {
+      const backup = path.join(this.pluginDir(), 'migration-backups', new Date().toISOString().replace(/[:.]/g, '-'));
+      for (const file of this.app.vault.getMarkdownFiles().filter(file => file.parent?.path === folder)) {
+        const content = await this.app.vault.read(file);
+        const properties = readFields(content, parseYaml);
+        await fs.mkdir(backup, { recursive: true });
+        await fs.writeFile(path.join(backup, file.name), content, 'utf8');
+        await this.app.vault.modify(file, renderNote(properties, 'https://www.notion.so'));
+      }
+      this.state.databaseVersion = 1; await this.persist();
+    }
+    if (!this.app.vault.getAbstractFileByPath(databasePath)) await this.app.vault.create(databasePath, renderDatabase());
+  }
+  async liveOptions(raw) {
+    let options = normalizeOptions(raw);
+    const workflowProperties = [];
+    const resolvedPaths = [];
+    for (const notePath of options.notePaths) {
+      let file = this.app.vault.getAbstractFileByPath(notePath);
+      if (!(file instanceof TFile) && notePath.startsWith('GPT网页批量生图/')) {
+        const name = notePath.split('/').pop();
+        const matches = this.app.vault.getMarkdownFiles().filter(candidate => candidate.path.startsWith('GPT网页批量生图/') && candidate.name === name);
+        if (matches.length === 1) file = matches[0];
+      }
+      if (!(file instanceof TFile)) throw new Error(`笔记不存在或存在多个同名候选：${notePath}`);
+      resolvedPaths.push(file.path);
+      const content = await this.app.vault.read(file);
+      if (/^---\r?\n/.test(content)) {
+        const properties = readFields(content, parseYaml);
+        if (properties['行业'] && Object.prototype.hasOwnProperty.call(properties, '参考图片方向')) workflowProperties.push(properties);
+      }
+    }
+    options.notePaths = resolvedPaths;
+    if (workflowProperties.length === 1) options = applyLiveFields(options, workflowProperties[0]);
+    return options;
+  }
+  async selectTemplate(id) {
+    const template = this.state.templates.find(template => template.id === id);
+    if (!template) throw new Error('工作流模板不存在');
+    const options = await this.liveOptions(structuredClone(template.options));
+    options.outputFolder = this.state.preferredOutputFolder || this.state.options.outputFolder;
+    this.state.options = options;
+    this.state.selectedTemplateId = id;
+    await this.persist();
+  }
+  pluginDir() { return path.join(this.root(), this.app.vault.configDir, 'plugins', this.manifest.id); }
+  runtimeDir() { return path.join(this.pluginDir(), 'runtime'); }
+  nodePath() { return path.join(this.runtimeDir(), 'node.exe'); }
+  workerPath() { return path.join(this.runtimeDir(), 'gpt-image-chatgpt-worker.mjs'); }
+  profile() {
+    const vaultId = createHash('sha256').update(this.root()).digest('hex').slice(0, 16);
+    return path.join(process.env.LOCALAPPDATA || require('node:os').homedir(), 'GPTWebBatchImages', vaultId, 'chrome-profile');
+  }
+  async checkRuntime() {
+    for (const file of [this.nodePath(), this.workerPath(), this.state.chromePath]) await fs.access(file);
+    const playwrightPath = path.join(this.runtimeDir(), 'node_modules', 'playwright-core', 'package.json');
+    await fs.access(playwrightPath);
+    return '插件内置 Node、网页执行器、Playwright 和系统 Chrome 均存在';
+  }
+  async importTemplates() {
+    const data = JSON.parse(await fs.readFile(path.join(this.pluginDir(), 'notion-workflows.json'), 'utf8'));
+    if (!Array.isArray(data.rows) || !data.rows.length) throw new Error('原始字段迁移尚未完成，可先直接选择仓库笔记使用');
+    const folder = 'GPT网页批量生图/工作流模板';
+    for (const dir of ['GPT网页批量生图', folder]) if (!this.app.vault.getAbstractFileByPath(dir)) await this.app.vault.createFolder(dir);
+    for (const row of data.rows) {
+      const notePath = `${folder}/${row[0]}.md`;
+      if (!this.app.vault.getAbstractFileByPath(notePath)) {
+        const content = renderNote(Object.fromEntries(databaseFields.map((field, index) => [field, row[index + 1] || ''])), data.source);
+        await this.app.vault.create(notePath, content);
+      }
+      const id = `notion-${row[0]}`;
+      if (!this.state.templates.some(template => template.id === id)) this.state.templates.push({ id, name: row[0], options: normalizeOptions({
+        title: row[0], notePaths: [notePath], aspectRatio: '3:4', generationMode: 'reference-guided',
+        referenceRoleMode: row[0].includes('打印表格') || row[0] === '财税知识分享图文' ? 'template-and-style-source' : 'per-image',
+        countMode: row[0] === '财税知识分享图文' ? 'source-minus-template' : 'fixed',
+        imageTemplate: row[10], prompt: `按照所选笔记《${row[0]}》的规则制作图文。`,
+      }) });
+    }
+    this.state.importedNotionTemplates = true; await this.persist(); this.refresh();
+  }
+  async login() {
+    await this.checkRuntime();
+    await fs.mkdir(this.profile(), { recursive: true });
+    const child = spawn(this.state.chromePath, [`--user-data-dir=${this.profile()}`, '--remote-debugging-port=9333', '--remote-debugging-address=127.0.0.1', '--no-first-run', '--new-window', '--window-position=100,100', '--window-size=1280,900', 'https://chatgpt.com'], { detached: true, stdio: 'ignore', windowsHide: false });
+    child.on('error', error => new Notice(error.message)); child.unref();
+    new Notice('已打开插件专用 Chrome。首次请登录 ChatGPT，完成后可加入队列。');
+  }
+  async context(options) {
+    const sections = [];
+    for (const filePath of options.notePaths) {
+      const file = this.app.vault.getAbstractFileByPath(filePath);
+      if (!(file instanceof TFile) || file.extension !== 'md') throw new Error(`笔记不存在：${filePath}`);
+      sections.push(`# ${file.path}\n${await this.app.vault.read(file)}`);
+    }
+    const result = sections.join('\n\n');
+    if (result.length > 100000) throw new Error('所选笔记超过 10 万字符，请减少范围；不会静默截断');
+    return result;
+  }
+  async references(options) {
+    if (options.generationMode === 'text-to-image') return [];
+    let files = options.referencePaths;
+    if (options.referenceInputMode === 'folder') {
+      if (!options.referenceFolder) throw new Error('请选择参考图文件夹');
+      files = (await fs.readdir(options.referenceFolder, { withFileTypes: true }))
+        .filter(entry => entry.isFile() && /\.(png|jpe?g|webp)$/i.test(entry.name))
+        .map(entry => path.join(options.referenceFolder, entry.name)).sort().slice(0, 10);
+    }
+    if (!files.length) throw new Error('当前模式需要参考图，请上传图片或选择文件夹');
+    for (const file of files) await fs.access(file);
+    return files;
+  }
+  async preview() {
+    const options = await this.liveOptions(this.state.options);
+    return buildCopyPrompt(options, await this.context(options));
+  }
+  async enqueue(raw, source = '手动') {
+    const options = await this.liveOptions(raw);
+    if (!options.prompt.trim() && !options.notePaths.length) throw new Error('请填写任务要求或选择笔记');
+    await this.checkRuntime();
+    const context = await this.context(options), references = await this.references(options);
+    if (options.countMode === 'source-minus-template') {
+      if (references.length < 2) throw new Error('本模板需要首张模板图和至少一张图文来源图');
+      options.count = references.length - 1;
+    }
+    this.state.queue.push({ id: randomUUID(), title: options.title || `图文-${new Date().toLocaleString()}`,
+      status: 'queued', source, options, context, references, createdAt: new Date().toISOString() });
+    this.paused = false;
+    await this.persist(); this.refresh(); void this.drain();
+  }
+  runWorker(job, mode, extra, taskFolder) {
+    if (job.removed) return Promise.reject(new Error('任务已从队列移除'));
+    return new Promise((resolve, reject) => {
+      const child = spawn(this.nodePath(), [this.workerPath()], {
+        cwd: this.runtimeDir(), windowsHide: true,
+        env: { ...process.env, CHROME_EXECUTABLE_PATH: this.state.chromePath },
+        stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
+      });
+      this.child = child;
+      let settled = false, errors = '';
+      const timer = setTimeout(() => finish(new Error('阶段超时。请检查 ChatGPT 及任务目录，避免直接重复生成。')), mode === 'copy' ? 10 * 60000 : 25 * 60000);
+      const finish = (error, result) => {
+        if (settled) return; settled = true; clearTimeout(timer); child.kill();
+        if (this.child === child) this.child = null;
+        if (error) reject(error); else resolve(result);
+      };
+      child.stderr.on('data', data => { errors = (errors + data).slice(-2000); });
+      child.on('error', error => finish(error));
+      child.on('exit', code => finish(new Error(`执行器退出 (${code}) ${errors}`)));
+      child.on('message', message => {
+        if (message.type === 'ready') child.send({ type: 'run-gpt-image-browser-task', payload: {
+          taskId: job.id, mode, baseUrl: 'https://chatgpt.com', referenceFiles: job.references,
+          referenceRoleMode: job.options.countMode === 'source-minus-template' ? 'template-and-content-source' : job.options.referenceRoleMode,
+          lifecycleConfig: { startBrowserBeforeRun: true, closeBrowserAfterRun: false,
+            debugPort: 9333, profileDir: this.profile(), enforceDedicatedHiddenBrowser: false },
+          tracePath: path.join(taskFolder, `${mode}-trace.jsonl`), outputFiles: [], ...extra,
+        } });
+        if (message.type === 'progress') { job.phase = message.text || message.phase; this.refresh(); }
+        if (message.type === 'error') finish(new Error(message.error));
+        if (message.type === 'result') finish(null, message);
+      });
+    });
+  }
+  async drain() {
+    if (this.running || this.paused || this.stopped) return;
+    const job = this.state.queue.find(item => item.status === 'queued');
+    if (!job) return;
+    this.running = true; job.status = 'running'; job.startedAt = new Date().toISOString();
+    try {
+      await this.persist();
+      const imageFolder = resolveOutputFolder(this.root(), job.options.outputFolder);
+      await fs.mkdir(imageFolder, { recursive: true });
+      const parent = path.join(this.root(), "GPT网页批量生图");
+      await fs.mkdir(parent, { recursive: true });
+      let absolute;
+      if (job.taskStorageVersion === 2 && job.outputPath) absolute = resolveOutputFolder(this.root(), job.outputPath);
+      else {
+        const name = taskFolderName(job.options);
+        for (let suffix = 1; ; suffix++) {
+          const candidate = path.join(parent, suffix === 1 ? name : `${name}-${suffix}`);
+          try { await fs.mkdir(candidate); absolute = candidate; break; }
+          catch (error) { if (error.code !== 'EEXIST') throw error; }
+        }
+      }
+      const relative = path.relative(this.root(), absolute);
+      const inVault = relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
+      await fs.mkdir(absolute, { recursive: true }); job.outputPath = absolute; job.taskStorageVersion = 2;
+      const copyPrompt = buildCopyPrompt(job.options, job.context);
+      await fs.writeFile(path.join(absolute, 'copy-prompt.txt'), copyPrompt, 'utf8');
+      job.phase = job.resumeCopyUrl ? '读取已完成的文案回复' : '生成文案与图片提示词'; this.refresh();
+      const copy = await this.runWorker(job, 'copy', { copyPrompt, resumeCopyUrl: job.resumeCopyUrl }, absolute);
+      if (job.removed) throw new Error('任务已从队列移除');
+      await fs.writeFile(path.join(absolute, 'copy-response.txt'), copy.copyResponse, 'utf8');
+      const items = parseCopyItems(copy.copyResponse, job.options.count, job.options);
+      const imagePrompt = buildImagePrompt(job.options, items, job.references.length);
+      await fs.writeFile(path.join(absolute, 'image-prompt.txt'), imagePrompt, 'utf8');
+      job.phase = '文案已读取，正在提交图片生成'; await this.persist(); this.refresh();
+      const outputs = items.map((_, index) => path.join(absolute, `image-${index + 1}.png`));
+      const result = await this.runWorker(job, 'image', { imagePrompt, outputFiles: outputs }, absolute);
+      if (job.removed) throw new Error('任务已从队列移除');
+      if (result.outputFilePaths?.length !== items.length) throw new Error(`下载数量不符：需要 ${items.length}，实际 ${result.outputFilePaths?.length || 0}`);
+      for (const output of outputs) {
+        if (job.removed) throw new Error('任务已从队列移除');
+        const bytes = await fs.readFile(output);
+        if (bytes.length < 20) throw new Error(`图片为空：${output}`);
+        if (job.options.stripMetadata) await fs.writeFile(output, stripPngMetadata(bytes));
+      }
+      job.imagePaths = [];
+      for (let index = 0; index < outputs.length; index++) {
+        const stem = imageFileStem();
+        for (let suffix = 1; ; suffix++) {
+          const destination = path.join(imageFolder, stem + (suffix === 1 ? '' : '-' + suffix) + '.png');
+          try { await fs.copyFile(outputs[index], destination, require('node:fs').constants.COPYFILE_EXCL); job.imagePaths.push(destination); break; }
+          catch (error) { if (error.code !== 'EEXIST') throw error; }
+        }
+        await fs.unlink(outputs[index]);
+      }
+      const report = [`# ${job.title}`, `项目 ID：${job.options.projectId || '未指定'}`, `来源笔记：${job.options.notePaths.map(p => `[[${p}]]`).join('、') || '无'}`,
+        ...items.map((item, index) => `## ${item.title || `图片 ${index + 1}`}\n\n${item.exactText}\n\n${item.imagePrompt}\n\n![图片 ${index + 1}](${require('node:url').pathToFileURL(job.imagePaths[index]).href})`),
+        '## 本次图片提示词', '```text', imagePrompt, '```'].join('\n\n');
+      if (job.removed) throw new Error('任务已从队列移除');
+      if (inVault) await this.app.vault.create(normalizePath(`${relative}/结果.md`), report);
+      else await fs.writeFile(path.join(absolute, '结果.md'), report, 'utf8');
+      job.status = 'succeeded'; job.phase = `已保存 ${outputs.length} 张图片`; new Notice(`${job.title}：生成完成`);
+    } catch (error) {
+      job.status = 'failed'; job.error = error.message; this.paused = true;
+      if (!job.removed) new Notice(`生图失败，队列已暂停：${error.message}`, 12000);
+    } finally {
+      job.completedAt = new Date().toISOString(); this.running = false;
+      await this.persist(); this.refresh(); if (!this.stopped) void this.drain();
+    }
+  }
+  async deleteQueueItem(id) {
+    const job = this.state.queue.find(item => item.id === id);
+    if (!job) return;
+    job.removed = true;
+    if (job.status === 'running') {
+      this.paused = true;
+      this.child?.kill();
+    }
+    this.state.queue = this.state.queue.filter(item => item.id !== id);
+    await this.persist(); this.refresh();
+  }
+  async clearFinishedQueueItems() {
+    this.state.queue = this.state.queue.filter(item => ['queued', 'running'].includes(item.status));
+    await this.persist(); this.refresh();
+  }
+  async tick() {
+    if (this.stopped || this.ticking) return;
+    this.ticking = true;
+    try {
+      const now = new Date();
+      for (const schedule of this.state.schedules) {
+        if (!scheduleDue(schedule, now)) continue;
+        schedule.lastRun = now.toISOString(); schedule.lastDay = `${now.getFullYear()}-${now.getMonth() + 1}-${now.getDate()}`;
+        if (schedule.mode === 'once') schedule.enabled = false;
+        await this.persist();
+        try { await this.enqueue(schedule.options, '定时'); schedule.error = ''; }
+        catch (error) { schedule.error = error.message; schedule.enabled = false; new Notice(`定时任务已停用：${error.message}`); }
+        await this.persist(); this.refresh();
+      }
+    } finally { this.ticking = false; }
+  }
+};
+
+class ImageView extends ItemView {
+  constructor(leaf, plugin) { super(leaf); this.plugin = plugin; }
+  getViewType() { return VIEW; }
+  getDisplayText() { return 'GPT网页批量生图'; }
+  getIcon() { return 'image-plus'; }
+  async onOpen() { this.render(); }
+  action(parent, title, handler) {
+    const button = parent.createEl('button', { text: title });
+    button.onclick = async () => { button.disabled = true; try { await handler(); } catch (error) { new Notice(error.message, 10000); } finally { button.disabled = false; } };
+    return button;
+  }
+  render() {
+    const el = this.contentEl; el.empty(); el.addClass('gpt-web-images');
+    const plugin = this.plugin, state = plugin.state, options = state.options;
+    el.createEl('h2', { text: 'GPT网页批量生图' });
+    el.createEl('p', { text: '选择笔记 → 生成文案与提示词 → ChatGPT 网页生图 → 保存到所选输出目录。网页模型由 ChatGPT 决定，参数作为提示词偏好。' });
+    const actions = el.createDiv({ cls: 'gpt-web-actions' });
+    this.action(actions, '打开 GPT生图数据库表格', () => plugin.openDatabase());
+    this.action(actions, '检查运行环境', async () => new Notice(await plugin.checkRuntime()));
+    this.action(actions, '打开 ChatGPT / 首次登录', () => plugin.login());
+    this.action(actions, '打开输出目录', () => require('electron').shell.openPath(resolveOutputFolder(plugin.root(), normalizeOptions(options).outputFolder)));
+
+    const templateRow = el.createDiv({ cls: 'gpt-web-actions' });
+    const templates = templateRow.createEl('select'); templates.createEl('option', { text: '选择工作流模板', value: '' });
+    state.templates.forEach(template => templates.createEl('option', { text: template.name, value: template.id }));
+    templates.value = state.selectedTemplateId || '';
+    templates.onchange = async () => {
+      if (!templates.value) return;
+      try { await plugin.selectTemplate(templates.value); this.render(); }
+      catch (error) { templates.value = state.selectedTemplateId || ''; new Notice(`模板加载失败：${error.message}`, 10000); }
+    };
+    const name = templateRow.createEl('input', { placeholder: '模板名称' });
+    this.action(templateRow, '保存模板', async () => {
+      if (!name.value.trim()) throw new Error('请输入模板名称');
+      const saved = normalizeOptions({ ...options, referencePaths: [] });
+      const existing = state.templates.find(t => t.name === name.value.trim());
+      if (existing) existing.options = saved; else state.templates.push({ id: randomUUID(), name: name.value.trim(), options: saved });
+      await plugin.persist(); this.render();
+    });
+    this.action(templateRow, '删除所选模板', async () => { state.templates = state.templates.filter(t => t.id !== templates.value); await plugin.persist(); this.render(); });
+    el.createEl('small', { text: '模板保留笔记路径、参考图文件夹、参数和提示词；临时上传的参考图不写入模板。选择单个工作流时，图片方向、比例及其中指定的分辨率以数据库最新字段为准。' });
+
+    const field = (label, key, choices) => {
+      const setting = new Setting(el).setName(label);
+      if (choices) setting.addDropdown(control => {
+        choices.forEach(([value, text]) => control.addOption(value, text));
+        control.setValue(String(options[key])).onChange(async value => { options[key] = key === 'count' ? Number(value) : value; await plugin.persist(); });
+      });
+      else setting.addText(control => control.setValue(String(options[key] || '')).onChange(async value => { options[key] = value; if (key === 'outputFolder') state.preferredOutputFolder = value; await plugin.persist(); }));
+    };
+    field('资产标题（可选）', 'title'); field('项目 ID（可选）', 'projectId');
+    const request = el.createEl('textarea', { placeholder: '输入本次任务要求，例如：按所选笔记生成 3 组小红书表格图文' });
+    request.value = options.prompt; request.onchange = async () => { options.prompt = request.value; await plugin.persist(); };
+    el.createEl('h3', { text: `知识库笔记（已选 ${options.notePaths.length} 篇）` });
+    el.createEl('small', { text: '选中笔记的原文和属性会随本次任务发送给 ChatGPT，作为文案和生图提示词的依据。选择工作流模板会自动选中其规则笔记，通常无需另选；额外笔记用于补充数据或规则。' });
+    const filter = el.createEl('input', { placeholder: '搜索笔记或文件夹路径' });
+    const notes = el.createDiv({ cls: 'gpt-web-note-list' });
+    const drawNotes = () => {
+      notes.empty(); const files = plugin.app.vault.getMarkdownFiles().filter(file =>
+        (!file.path.startsWith(`${options.outputFolder}/`) || options.notePaths.includes(file.path) || state.templates.some(template => template.options.notePaths?.includes(file.path))) &&
+        file.path.toLowerCase().includes(filter.value.toLowerCase())).sort((a, b) => Number(options.notePaths.includes(b.path)) - Number(options.notePaths.includes(a.path)));
+      this.action(notes, '选择筛选结果（最多 50 篇）', async () => { if (files.length > 50) throw new Error('筛选结果超过 50 篇，请缩小范围'); options.notePaths = [...new Set([...options.notePaths, ...files.map(file => file.path)])]; await plugin.persist(); this.render(); });
+      files.slice(0, 200).forEach(file => {
+        const label = notes.createEl('label'); const input = label.createEl('input', { type: 'checkbox' }); input.checked = options.notePaths.includes(file.path);
+        label.appendText(file.path); input.onchange = async () => { options.notePaths = input.checked ? [...new Set([...options.notePaths, file.path])] : options.notePaths.filter(p => p !== file.path); await plugin.persist(); };
+      });
+      if (files.length > 200) notes.createEl('p', { text: '仅显示前 200 篇，请搜索缩小范围。' });
+    }; filter.oninput = drawNotes; drawNotes();
+    const selection = el.createDiv({ cls: 'gpt-web-actions' });
+    this.action(selection, '使用当前笔记', async () => { const file = plugin.app.workspace.getActiveFile(); if (!file || file.extension !== 'md') throw new Error('请先打开一篇 Markdown 笔记'); options.notePaths = [file.path]; await plugin.persist(); this.render(); });
+    this.action(selection, '清空笔记', async () => { options.notePaths = []; await plugin.persist(); this.render(); });
+    el.createEl('small', { text: options.notePaths.join('；') || '未选择笔记' });
+
+    field('生成方式', 'generationMode', [['text-to-image', '文生图'], ['reference-guided', '参考图引导'], ['image-to-image', '图生图']]);
+    field('参考图来源', 'referenceInputMode', [['upload', '上传参考图'], ['folder', '参考图文件夹']]);
+    field('参考图用途', 'referenceRoleMode', [['per-image', '逐张参考图'], ['template-and-style-source', '首张模板 + 其余风格来源']]);
+    const uploads = el.createEl('input', { type: 'file' }); uploads.accept = 'image/png,image/jpeg,image/webp'; uploads.multiple = true;
+    uploads.onchange = async () => {
+      const { webUtils } = require('electron'); const files = Array.from(uploads.files || []);
+      if (files.length > 10) { new Notice('最多选择 10 张参考图'); return; }
+      options.referencePaths = files.map(file => webUtils?.getPathForFile(file) || file.path);
+      await plugin.persist(); this.render();
+    };
+    el.createEl('small', { text: options.referencePaths.join('；') || '未上传参考图' });
+    field('参考图文件夹（绝对路径，按文件名排序取前 10 张）', 'referenceFolder');
+    this.action(el, '清空参考图/文件夹', async () => { options.referencePaths = []; options.referenceFolder = ''; await plugin.persist(); this.render(); });
+    field('模型偏好', 'model', [['gpt-image-2', 'gpt-image-2'], ['auto', 'ChatGPT 自动']]);
+    field('图片比例', 'aspectRatio', ['3:4', '4:3', '9:16', '16:9', '1:1', '2.35:1', 'auto'].map(v => [v, v]));
+    field('图片尺寸偏好', 'size', [['', '自动（按比例）'], ['1024x1024', '1024 × 1024'], ['1024x1536', '1024 × 1536'], ['1536x1024', '1536 × 1024']]);
+    field('质量偏好', 'quality', ['auto', 'low', 'medium', 'high'].map(v => [v, v]));
+    field('批量图文组数', 'count', Array.from({ length: 10 }, (_, i) => [String(i + 1), `${i + 1} 组 / ${i + 1} 张独立图片`]));
+    field('生成数量规则', 'countMode', [['fixed', '使用上面指定的组数'], ['source-minus-template', '参考图张数减 1（首张为模板）']]);
+    field('成品图片输出目录（支持任意本地文件夹）', 'outputFolder');
+    this.action(el, '选择输出文件夹…', () => plugin.pickOutputFolder());
+    el.createEl('small', { text: '可选择任意盘符或共享目录；手动填写相对路径时，以当前仓库为起点。成品 PNG 直接保存到所选目录根部，不建子文件夹；提示词、文案、结果和日志仅保存在仓库内 GPT网页批量生图下的独立任务文件夹。' });
+    new Setting(el).setName('下载后清理 PNG 文字/EXIF 元数据').setDesc('不修改图片像素，不移除可见水印。').addToggle(toggle => toggle.setValue(options.stripMetadata).onChange(async value => { options.stripMetadata = value; await plugin.persist(); }));
+
+    const details = el.createEl('details'); details.createEl('summary', { text: '提示词模板与预览' });
+    for (const [key, label] of [['copyTemplate', '文案生成提示词（留空使用默认）'], ['imageTemplate', '图片生成提示词（留空使用默认）']]) {
+      details.createEl('p', { text: label }); const area = details.createEl('textarea'); area.value = options[key];
+      area.onchange = async () => { options[key] = area.value; await plugin.persist(); };
+    }
+    const preview = details.createEl('textarea'); preview.readOnly = true; preview.placeholder = '点击预览，查看将发送给 ChatGPT 的文案提示词及所选原文。图片提示词在文案生成后保存。';
+    this.action(details, '预览文案提示词', async () => { preview.value = await plugin.preview(); });
+    this.action(details, '复制预览提示词', async () => { const text = await plugin.preview(); preview.value = text; await navigator.clipboard.writeText(text); new Notice('已复制提示词'); });
+    el.createEl('p', { text: '加入队列会把本次选中的笔记原文、任务要求和参考图发送给 ChatGPT；队列按顺序执行。' });
+    this.action(el, '加入 ChatGPT 网页生图队列', () => plugin.enqueue(options));
+
+    el.createEl('h3', { text: '定时任务' });
+    el.createEl('small', { text: '仅在 Obsidian 和插件运行时触发；每日任务不补跑错过的时间；一次任务到期后首次检查执行。默认未创建定时任务。' });
+    const scheduleRow = el.createDiv({ cls: 'gpt-web-actions' });
+    const mode = scheduleRow.createEl('select'); mode.createEl('option', { value: 'daily', text: '每天执行' }); mode.createEl('option', { value: 'once', text: '指定日期一次' });
+    const at = scheduleRow.createEl('input', { type: 'time' }); at.value = '09:00'; mode.onchange = () => { at.type = mode.value === 'daily' ? 'time' : 'datetime-local'; at.value = mode.value === 'daily' ? '09:00' : ''; };
+    this.action(scheduleRow, '创建并启用定时任务', async () => {
+      if (!at.value || (mode.value === 'once' && Date.parse(at.value) <= Date.now())) throw new Error('请选择有效的未来时间');
+      const saved = normalizeOptions(options); await plugin.context(saved); await plugin.references(saved); await plugin.checkRuntime();
+      if (!saved.prompt.trim() && !saved.notePaths.length) throw new Error('请填写任务或选择笔记');
+      state.schedules.push({ id: randomUUID(), enabled: true, mode: mode.value, time: mode.value === 'daily' ? at.value : '', runAt: mode.value === 'once' ? new Date(at.value).toISOString() : '', options: structuredClone(saved) });
+      await plugin.persist(); this.render();
+    });
+    state.schedules.forEach(schedule => {
+      const row = el.createDiv({ cls: 'gpt-web-job' }); row.createEl('span', { text: `${schedule.enabled ? '启用' : '停用'} · ${schedule.mode === 'daily' ? `每日 ${schedule.time}` : schedule.runAt} · ${schedule.options.title || '未命名'} ${schedule.error || ''}` });
+      this.action(row, schedule.enabled ? '停用' : '启用', async () => { schedule.enabled = !schedule.enabled; await plugin.persist(); this.render(); });
+      this.action(row, '删除', async () => { state.schedules = state.schedules.filter(s => s.id !== schedule.id); await plugin.persist(); this.render(); });
+    });
+    el.createEl('h3', { text: `队列 · ${plugin.paused ? '已暂停' : '运行中'} · ${state.queue.filter(j => j.status === 'queued').length} 等待` });
+    const controls = el.createDiv({ cls: 'gpt-web-actions' });
+    this.action(controls, '暂停后续任务', () => { plugin.paused = true; this.render(); });
+    this.action(controls, '继续队列', () => { plugin.paused = false; void plugin.drain(); this.render(); });
+    this.action(controls, '清空已结束记录', () => plugin.clearFinishedQueueItems());
+    el.createEl('small', { text: '删除队列记录会保留已生成文件。停止执行仅中止本地任务等待，不撤销 ChatGPT 已开始的生成。' });
+    state.queue.slice(-30).reverse().forEach(job => {
+      const row = el.createDiv({ cls: 'gpt-web-job' }); row.createEl('div', { text: `${job.title} · ${job.status} · ${job.phase || ''}` });
+      if (job.error) row.createEl('div', { text: job.error });
+      if (job.outputPath) this.action(row, '打开任务目录', () => require('electron').shell.openPath(resolveOutputFolder(plugin.root(), job.outputPath)));
+      if (job.status === 'queued') this.action(row, '取消排队', async () => { job.status = 'cancelled'; await plugin.persist(); this.render(); });
+      this.action(row, job.status === 'running' ? '停止并删除' : '删除记录', () => plugin.deleteQueueItem(job.id));
+    });
+  }
+}
+
+class ImageSettings extends PluginSettingTab {
+  constructor(app, plugin) { super(app, plugin); this.plugin = plugin; }
+  display() {
+    this.containerEl.empty();
+    this.containerEl.createEl('h2', { text: 'GPT网页批量生图运行环境' });
+    this.containerEl.createEl('p', { text: '插件自带 Node 和网页执行器，不依赖外部 Node 安装。仅支持桌面 Windows。Chrome 登录资料保存在本机 LocalAppData，不随笔记同步。' });
+    for (const [key, label] of [['chromePath', 'Chrome 可执行文件']]) {
+      new Setting(this.containerEl).setName(label).addText(text => text.setValue(this.plugin.state[key]).onChange(async value => { this.plugin.state[key] = value.trim(); await this.plugin.persist(); }));
+    }
+  }
+}

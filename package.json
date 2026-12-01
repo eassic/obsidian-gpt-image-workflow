@@ -1,0 +1,21 @@
+{
+  "name": "obsidian-image-workflow",
+  "version": "0.3.1",
+  "private": true,
+  "description": "GPT网页批量生图：Obsidian 中的 ChatGPT 网页图片工作流",
+  "engines": {
+    "node": ">=22 <23"
+  },
+  "scripts": {
+    "build": "node scripts/build.cjs",
+    "test": "node --test tests/*.test.cjs tests/*.test.mjs"
+  },
+  "dependencies": {
+    "playwright-core": "1.60.0"
+  },
+  "devDependencies": {
+    "esbuild": "0.25.12",
+    "jsdom": "^29.0.1",
+    "yaml": "2.8.3"
+  }
+}

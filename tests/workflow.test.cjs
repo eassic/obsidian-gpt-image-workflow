@@ -1,0 +1,117 @@
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs/promises');
+const os = require('node:os');
+const path = require('node:path');
+const Module = require('node:module');
+const flow = require('../src/workflow');
+
+test('allow external output paths, reject ambiguous drive paths and incorrect copy batches', () => {
+  for (const folder of ['../private', 'D:\\other', 'D:/', '//server/share/images']) assert.ok(flow.normalizeOptions({ outputFolder: folder }).outputFolder);
+  assert.throws(() => flow.normalizeOptions({ outputFolder: 'D:images' }));
+  assert.throws(() => flow.parseCopyItems('{"文案列表":[]}', 1));
+  assert.throws(() => flow.parseCopyItems('{"文案列表":[{"正文文案":"正文"}]}', 1));
+  const items = flow.parseCopyItems('```json\n{"文案列表":[{"正文文案":"真实文案","图片提示词":"蓝色"}]}\n```', 1);
+  assert.match(flow.buildImagePrompt(flow.normalizeOptions({}), items, 0), /真实文案/);
+});
+
+test('PNG metadata removal keeps exact image data and refuses malformed files', () => {
+  const png = Buffer.from('89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000b49444154789c636000020000050001a5f645400000000049454e44ae426082', 'hex');
+  const text = Buffer.from('000000057445587468656c6c6f00000000', 'hex');
+  const withText = Buffer.concat([png.subarray(0, 33), text, png.subarray(33)]);
+  assert.deepEqual(flow.stripPngMetadata(withText), png);
+  assert.throws(() => flow.stripPngMetadata(png.subarray(0, 35)));
+  assert.throws(() => flow.stripPngMetadata(Buffer.from('not an image')));
+});
+
+test('daily schedules do not catch up or run twice; once schedules run once when overdue', () => {
+  const now = new Date(2026, 11, 1, 9, 0);
+  assert.equal(flow.scheduleDue({ enabled: true, mode: 'daily', time: '09:00' }, now), true);
+  assert.equal(flow.scheduleDue({ enabled: true, mode: 'daily', time: '09:00', lastDay: '2026-12-1' }, now), false);
+  assert.equal(flow.scheduleDue({ enabled: true, mode: 'daily', time: '08:59' }, now), false);
+  assert.equal(flow.scheduleDue({ enabled: false, mode: 'daily', time: '09:00' }, now), false);
+  assert.equal(flow.scheduleDue({ enabled: true, mode: 'once', runAt: new Date(now - 60000).toISOString() }, now), true);
+  assert.equal(flow.scheduleDue({ enabled: true, mode: 'once', runAt: now.toISOString(), lastRun: now.toISOString() }, now), false);
+});
+
+const originalLoad = Module._load;
+class StubPlugin {}
+Module._load = function(name, ...args) {
+  if (name === 'obsidian') return { Plugin: StubPlugin, ItemView: class {}, PluginSettingTab: class {}, Setting: class {}, Notice: class {}, TFile: class {}, normalizePath: s => s.replace(/\\/g, '/') };
+  return originalLoad.call(this, name, ...args);
+};
+const Plugin = require('../src/main');
+Module._load = originalLoad;
+
+test('two-stage task writes prompts and result, malformed response stops before image stage and pauses queue', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'gpt-web-obsidian-test-'));
+  const plugin = new Plugin();
+  plugin.app = { vault: { create: async (file, text) => fs.writeFile(path.join(root, file), text) } };
+  plugin.root = () => root; plugin.persist = async () => {}; plugin.refresh = () => {};
+  const job = { id: 'success', title: '检查任务', options: flow.normalizeOptions({ stripMetadata: false }), references: [], context: '仅本次笔记', status: 'queued' };
+  plugin.state = { queue: [job] };
+  const modes = [];
+  plugin.runWorker = async (job, mode, payload) => {
+    modes.push(mode);
+    if (mode === 'copy') { assert.match(payload.copyPrompt, /仅本次笔记/); return { copyResponse: '{"文案列表":[{"正文文案":"正文","图片提示词":"简洁排版"}]}' }; }
+    for (const output of payload.outputFiles) await fs.writeFile(output, Buffer.alloc(30));
+    return { outputFilePaths: payload.outputFiles };
+  };
+  await plugin.drain();
+  assert.equal(job.status, 'succeeded'); assert.deepEqual(modes, ['copy', 'image']);
+  const report = await fs.readFile(path.join(job.outputPath, '结果.md'), 'utf8');
+  assert.match(report, /file:/); assert.match(report, /正文/);
+  const externalRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'gpt-web-external-output-'));
+  const external = { ...job, id: 'outside-vault', outputPath: undefined, status: 'queued', options: flow.normalizeOptions({ stripMetadata: false, outputFolder: externalRoot }) };
+  plugin.state.queue = [external];
+  await plugin.drain();
+  assert.equal(external.status, 'succeeded');
+  assert.equal(path.dirname(external.outputPath), path.join(root, 'GPT网页批量生图'));
+  assert.equal(path.dirname(external.imagePaths[0]), externalRoot);
+  assert.match(path.basename(external.imagePaths[0]), /^\d{8}-\d{6}(-\d+)?\.png$/);
+  assert.deepEqual(await fs.readdir(externalRoot), [path.basename(external.imagePaths[0])]);
+  assert.match(path.basename(external.outputPath), /^图片生成-生成1张图-/);
+  const externalReport = await fs.readFile(path.join(external.outputPath, '结果.md'), 'utf8');
+  assert.match(externalReport, /file:/);
+  await fs.access(external.imagePaths[0]);
+  await assert.rejects(fs.access(path.join(external.outputPath, 'image-1.png')));
+  await plugin.deleteQueueItem(external.id);
+  assert.equal(plugin.state.queue.length, 0);
+  await fs.access(external.imagePaths[0]);
+  await assert.rejects(fs.access(path.join(external.outputPath, 'image-1.png')));
+  const failed = { ...job, id: 'failure', status: 'queued' };
+  const next = { ...job, id: 'waiting', status: 'queued' };
+  plugin.state.queue = [failed, next];
+  plugin.runWorker = async (job, mode) => { assert.equal(mode, 'copy'); return { copyResponse: '{}' }; };
+  await plugin.drain();
+  assert.equal(failed.status, 'failed'); assert.equal(next.status, 'queued'); assert.equal(plugin.paused, true);
+});
+
+test('readable task names and concrete table validation reject placeholder data before images', () => {
+  assert.equal(flow.taskFolderName({count:5,notePaths:['目录/公司转让-设计资源表格-分行业.md']},new Date('2026-12-01T00:00:00Z')), '图片生成-生成5张图-公司转让-设计资源表格-分行业-20261201');
+  const text = '科技公司转让\n地区｜公司名称｜年限｜注册资金｜转让价\n' + Array.from({length:10},(_,i)=>`深圳｜深圳**科技有限公司｜${2011+i}年｜100万｜3500`).join('\n') + '\n可迁出｜资料齐全';
+  const json = body => JSON.stringify({文案列表:[{正文文案:body,图片提示词:'平面表格'}]});
+  assert.equal(flow.parseCopyItems(json(text),1,{requireConcreteTableData:true}).length,1);
+  assert.throws(()=>flow.parseCopyItems(json(text.replace('3500','待核实')),1,{requireConcreteTableData:true}));
+  assert.throws(()=>flow.parseCopyItems(json(text.replace('3500','1500')),1,{requireConcreteTableData:true}));
+});
+
+test('queue removal stops active worker; clearing history retains waiting and running tasks', async () => {
+  const plugin = new Plugin(); plugin.persist = async () => {}; plugin.refresh = () => {};
+  let stopped = 0; plugin.child = { kill: () => { stopped++; } };
+  plugin.state = { queue: [{ id: 'active', status: 'running' }, { id: 'waiting', status: 'queued' }, { id: 'failed', status: 'failed' }, { id: 'done', status: 'succeeded' }] };
+  await plugin.clearFinishedQueueItems();
+  assert.deepEqual(plugin.state.queue.map(job => job.id), ['active', 'waiting']);
+  await plugin.deleteQueueItem('active');
+  assert.equal(stopped, 1); assert.equal(plugin.paused, true);
+  assert.deepEqual(plugin.state.queue.map(job => job.id), ['waiting']);
+  await plugin.deleteQueueItem('waiting'); assert.equal(plugin.state.queue.length, 0);
+});
+
+test('image prompt enforces both safe margins after custom template and filenames use download time', () => {
+  const prompt = flow.buildImagePrompt({imageTemplate:'全宽表格'},[{imagePrompt:'贴边排版',exactText:'内容'}],0);
+  assert.match(prompt, /左侧 5% 和右侧 5%/);
+  assert.match(prompt, /不得出现任何文字、表格边框或表格线/);
+  assert.ok(prompt.indexOf('强制版式限制') > prompt.indexOf('贴边排版'));
+  assert.equal(flow.imageFileStem(new Date('2026-12-01T10:12:34Z')), '20261201-181234');
+});

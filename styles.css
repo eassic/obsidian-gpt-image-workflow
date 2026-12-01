@@ -1,0 +1,9 @@
+.gpt-web-images { padding: 24px; max-width: 1080px; margin: auto; overflow-y: auto; }
+.gpt-web-images textarea { width: 100%; min-height: 130px; margin: 10px 0; resize: vertical; }
+.gpt-web-images small { display: block; color: var(--text-muted); overflow-wrap: anywhere; }
+.gpt-web-actions { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0; }
+.gpt-web-note-list { max-height: 220px; overflow-y: auto; border: 1px solid var(--background-modifier-border); padding: 10px; margin: 8px 0; }
+.gpt-web-note-list label { display: flex; align-items: center; gap: 8px; padding: 3px; }
+.gpt-web-job { border: 1px solid var(--background-modifier-border); border-radius: 8px; padding: 12px; margin: 8px 0; overflow-wrap: anywhere; }
+.gpt-web-job button { margin: 6px 6px 0 0; }
+.gpt-web-images .setting-item { gap: 20px; }
