@@ -1,3 +1,4 @@
+import { resolveUploadInput } from './upload-input.mjs';
 import { readComposerAttachments } from './attachment-reader.mjs';
 import { readAssistantTextsFromDocument } from './response-reader.mjs';
 import fs from 'node:fs/promises';
@@ -848,46 +849,6 @@ async function waitForLatestAssistantJson(page, timeoutMs = 480000, options = {}
   throw new Error(`文案智能体超时未返回 JSON，最后读取到：${latestText.slice(0, 500)}`);
 }
 
-async function resolveComposerUploadFileInput(page) {
-  const selectors = [
-    'form[data-type="unified-composer"] input#upload-files[type="file"]',
-    'form[data-type="unified-composer"] input[type="file"]',
-    'form input#upload-files[type="file"]',
-    'form input[type="file"]',
-  ];
-  for (const selector of selectors) {
-    const locator = page.locator(selector).last();
-    if ((await locator.count().catch(() => 0)) > 0) return locator;
-  }
-  return null;
-}
-
-async function openAttachmentMenu(page) {
-  await closeBlockingUpsells(page);
-  const plusButton = page.locator('[data-testid="composer-plus-btn"]').first();
-  if (!(await plusButton.isVisible().catch(() => false))) {
-    throw new Error('没有找到 ChatGPT 底部 + 上传入口。');
-  }
-  await plusButton.click();
-  await page.waitForTimeout(800);
-}
-
-async function resolveUploadFileInput(page, options = {}) {
-  const composerInput = await resolveComposerUploadFileInput(page);
-  if (composerInput) return composerInput;
-
-  const imageInput = page.locator('input[type="file"][accept*="image"]').last();
-  if (options.inputKind !== 'file' && (await imageInput.count().catch(() => 0)) > 0) return imageInput;
-
-  const genericInput = page.locator('input[type="file"]:not([accept]), input[type="file"][accept=""]').last();
-  if (options.inputKind === 'file' && (await genericInput.count().catch(() => 0)) > 0) return genericInput;
-
-  const fallbackInput = page.locator('input[type="file"]').last();
-  if ((await fallbackInput.count().catch(() => 0)) > 0) return fallbackInput;
-
-  throw new Error('打开上传菜单后没有找到文件选择控件。');
-}
-
 async function countVisibleImageAttachmentPreviews(page) {
   const state = await page.evaluate(readComposerAttachments);
   return Math.max(state.images, state.names.filter(name => /\.(png|jpe?g|webp|gif)$/i.test(name)).length);
@@ -989,11 +950,7 @@ async function attachInputFiles(page, inputFiles, options = {}) {
         beforeAttachmentCount: attachmentCount,
       });
       try {
-        let fileInput = await resolveComposerUploadFileInput(page);
-        if (!fileInput) {
-          await openAttachmentMenu(page);
-          fileInput = await resolveUploadFileInput(page, { inputKind });
-        }
+        const fileInput = await resolveUploadInput(page, { inputKind });
         await fileInput.setInputFiles([uploadPath], { timeout: 120000 });
         await waitForAttachmentAccepted(page, attachmentCount, 1, 180000, inputKind, path.basename(uploadPath));
         attachmentCount += inputKind === 'image' ? 1 : 1;
