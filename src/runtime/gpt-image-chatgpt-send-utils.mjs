@@ -1,3 +1,4 @@
+import { readUserTurnCount, readGenerationBusy, readUserMessageKeys } from './message-state-reader.mjs';
 export async function waitForComposer(page) {
   const selectors = [
     '#prompt-textarea[contenteditable="true"]',
@@ -12,7 +13,7 @@ export async function waitForComposer(page) {
 
   while (Date.now() - startedAt < 120000) {
     for (const selector of selectors) {
-      const locator = page.locator(selector).first();
+      const locator = page.locator(selector + ':visible').first();
       const count = await locator.count().catch(() => 0);
       if (count < 1) continue;
       const visible = await locator.isVisible().catch(() => false);
@@ -37,22 +38,9 @@ async function readComposerText(composer) {
   return String(domText || '').trim();
 }
 
-async function countUserTurns(page) {
-  return page.evaluate(() => Array.from(document.querySelectorAll('[data-message-author-role="user"], [data-turn="user"], article[data-testid*="user"], section[data-testid*="user"]'))
-    .filter((element) => {
-      const text = (element.innerText || '').trim();
-      return Boolean(text);
-    }).length).catch(() => 0);
-}
+async function countUserTurns(page) { return page.evaluate(readUserTurnCount); }
 
-export async function isGenerationBusy(page) {
-  return page.evaluate(() => Array.from(document.querySelectorAll('button')).some((button) => {
-    const label = button.getAttribute('aria-label') || '';
-    const text = button.innerText || '';
-    return /停止生成|停止回答|Stop generating|Stop responding/i.test(label)
-      || /停止生成|停止回答|Stop generating|Stop responding/i.test(text);
-  })).catch(() => false);
-}
+export async function isGenerationBusy(page) { return page.evaluate(readGenerationBusy); }
 
 async function emitTrace(options, event, data = {}) {
   if (typeof options.onTrace !== 'function') return;
@@ -81,7 +69,7 @@ async function clickSendButton(page, timeoutMs) {
   return false;
 }
 
-async function waitForSubmitConfirmed(page, composer, beforeUserTurnCount, beforeUrl, timeoutMs) {
+async function waitForSubmitConfirmed(page, composer, beforeUserTurnCount, beforeUrl, timeoutMs, beforeKeys = []) {
   const startedAt = Date.now();
 
   while (Date.now() - startedAt < timeoutMs) {
@@ -91,6 +79,8 @@ async function waitForSubmitConfirmed(page, composer, beforeUserTurnCount, befor
       countUserTurns(page),
       isGenerationBusy(page),
     ]);
+    const keys = await page.evaluate(readUserMessageKeys);
+    if (keys.some(key => !beforeKeys.includes(key))) return { confirmedBy: 'user-message' };
     if (userTurnCount > beforeUserTurnCount) return { confirmedBy: 'user-message' };
     if (busy) return { confirmedBy: 'generation-busy' };
     const currentUrl = String(page.url?.() || '');
@@ -116,6 +106,7 @@ export async function sendComposerMessage(page, message, options = {}) {
   for (let attempt = 1; attempt <= attempts; attempt += 1) {
     const beforeUserTurnCount = await countUserTurns(page);
     const beforeUrl = String(page.url?.() || '');
+    const beforeKeys = await page.evaluate(readUserMessageKeys);
     await emitTrace(options, `${tracePrefix}:submit-attempt`, {
       attempt,
       beforeUserTurnCount,
@@ -136,7 +127,7 @@ export async function sendComposerMessage(page, message, options = {}) {
     }
 
     if (lastMethod !== 'none') {
-      const confirmed = await waitForSubmitConfirmed(page, composer, beforeUserTurnCount, beforeUrl, confirmationTimeoutMs);
+      const confirmed = await waitForSubmitConfirmed(page, composer, beforeUserTurnCount, beforeUrl, confirmationTimeoutMs, beforeKeys);
       if (confirmed) {
         await emitTrace(options, `${tracePrefix}:submit-confirmed`, {
           attempt,
@@ -148,6 +139,7 @@ export async function sendComposerMessage(page, message, options = {}) {
     }
 
     const composerText = await readComposerText(composer);
+    if (!composerText) throw new Error('发送状态尚未核实但输入框已清空，停止重发以避免重复请求');
     await emitTrace(options, `${tracePrefix}:submit-not-confirmed`, {
       attempt,
       method: lastMethod,

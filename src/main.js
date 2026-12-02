@@ -269,10 +269,11 @@ module.exports = class GptWebBatchImages extends Plugin {
       job.phase = job.resumeCopyUrl ? '读取已完成的文案回复' : '生成文案与图片提示词'; this.refresh();
       const copy = (job.copyComplete || job.resumeImageUrl)
         ? { copyResponse: await fs.readFile(path.join(absolute, 'copy-response.txt'), 'utf8') }
-        : await this.runWorker(job, 'copy', { copyPrompt, resumeCopyUrl: job.resumeCopyUrl }, absolute);
+        : await this.runWorker(job, 'copy', { copyPrompt, resumeCopyUrl: job.resumeCopyUrl, referenceFiles: job.options.countMode === 'source-minus-template' ? job.references : [] }, absolute);
       if (job.removed) throw new Error('任务已从队列移除');
       await fs.writeFile(path.join(absolute, 'copy-response.txt'), copy.copyResponse, 'utf8');
       job.copyComplete = true;
+      job.copyReferencesUploaded ??= job.options.countMode === 'source-minus-template';
       if (copy.conversationUrl) { job.copyConversationUrl = copy.conversationUrl; job.conversationUrls = [...new Set([...(job.conversationUrls || []), copy.conversationUrl])]; }
       await this.persist();
       const items = parseCopyItems(copy.copyResponse, job.options.count, job.options);
@@ -284,7 +285,7 @@ module.exports = class GptWebBatchImages extends Plugin {
       const pending = items.map((_,index)=>index).filter(index=>!job.imagePaths[index]);
       if (pending.length) {
         const pendingPrompt = imagePrompt;
-        const result = await this.runWorker(job, 'image', { batchMode:true, imagePrompt:pendingPrompt, outputFiles:outputs, referenceFiles:job.references, conversationUrl:job.copyConversationUrl }, absolute);
+        const result = await this.runWorker(job, 'image', { batchMode:true, imagePrompt:pendingPrompt, outputFiles:outputs, referenceFiles:job.references, conversationUrl:job.copyConversationUrl, referencesAlreadyInConversation:job.copyReferencesUploaded }, absolute);
         if (result.conversationUrl) job.conversationUrls = [...new Set([...(job.conversationUrls || []),result.conversationUrl])];
         if (result.outputFilePaths?.length !== items.length) throw new Error('下载数量不符，保留会话以便继续');
         await this.persist();

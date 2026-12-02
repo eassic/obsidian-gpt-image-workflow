@@ -1484,6 +1484,7 @@ async function runBrowserTask(payload) {
       let state = await fs.readFile(checkpointPath, 'utf8').then(JSON.parse).catch(error => { if (error.code === 'ENOENT') return {}; throw error; });
       const save = async value => { await fs.writeFile(checkpointPath, JSON.stringify(value, null, 2), 'utf8'); if (value.url) emit('progress', {conversationUrl:value.url,text:'同一会话已下载 '+value.downloaded.length+'/'+outputFiles.length+' 张'}); };
       const result = await runImageBatch({ outputFiles, state, save, ops: {
+        requireSingleReply: true,
         open: async value => {
           const existing = value.url || payload.conversationUrl;
           if (existing) { if (!/^https:\/\/chatgpt\.com\/c\/[a-f0-9-]{36}$/i.test(existing)) throw new Error('无效会话链接'); await session.page.goto(existing, {waitUntil:'domcontentloaded'}); await waitForComposer(session.page); }
@@ -1491,7 +1492,11 @@ async function runBrowserTask(payload) {
         },
         url: async () => session.page.url(),
         submitInitial: async () => {
-          if (!payload.conversationUrl) await attachInputFiles(session.page, (payload.referenceFiles || []).map(value=>({type:'local_path',value})), {inputKind:'image',tracePath});
+          if (!state.referencesAttached && !payload.referencesAlreadyInConversation) await attachInputFiles(session.page, (payload.referenceFiles || []).map(value=>({type:'local_path',value})), {inputKind:'image',tracePath});
+          state.referencesAttached = true;
+          state.seen = [...new Set([...(state.seen || []), ...(await getGeneratedImageSources(session.page)).map(image=>image.src)])];
+          await writeTrace(tracePath,'batch:references-confirmed',{count:(payload.referenceFiles||[]).length,alreadyInConversation:Boolean(payload.referencesAlreadyInConversation)});
+          state.submissionStarted = true; state.url = session.page.url(); await save(state);
           const prompt = buildImageGenerationSubmissionPrompt({prompt:payload.imagePrompt,imageCount:outputFiles.length,attachedReferenceImageCount:(payload.referenceFiles||[]).length,attachedPromptFileCount:0,referenceRoleMode:payload.referenceRoleMode});
           await sendComposerMessage(session.page, prompt, {tracePrefix:'batch',onTrace:(event,data)=>writeTrace(tracePath,event,data)});
         },
