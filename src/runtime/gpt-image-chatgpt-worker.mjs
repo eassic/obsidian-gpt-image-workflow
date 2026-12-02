@@ -1,3 +1,6 @@
+import { createHash } from 'node:crypto';
+import { runImageBatch } from './batch-runner.mjs';
+import { deleteTaskConversations } from './conversation-cleanup.mjs';
 import { readGeneratedImagesFromDocument } from './generated-image-reader.mjs';
 import { resolveUploadInput } from './upload-input.mjs';
 import { readComposerAttachments } from './attachment-reader.mjs';
@@ -1383,7 +1386,7 @@ async function runBrowserTask(payload) {
   const baseUrl = String(payload.baseUrl || 'https://chatgpt.com');
   const tracePath = String(payload.tracePath || '');
   const outputFiles = Array.isArray(payload.outputFiles) ? payload.outputFiles : [];
-  const mode = payload.mode === 'image' ? 'image' : 'copy';
+  const mode = ['image','cleanup'].includes(payload.mode) ? payload.mode : 'copy';
 
   emit('progress', { phase: 'starting', text: '[worker] 启动浏览器会话', tracePath });
   await writeTrace(tracePath, 'task:start', {
@@ -1464,6 +1467,7 @@ async function runBrowserTask(payload) {
       });
       emit('result', {
         copyResponse,
+        conversationUrl: session.page.url(),
         outputFilePaths: [],
         downloadMethod: 'none',
         tracePath,
@@ -1471,6 +1475,53 @@ async function runBrowserTask(payload) {
       return;
     }
 
+    if (mode === 'cleanup') {
+      const deleted = await deleteTaskConversations(session.page, payload.conversationUrls || []);
+      emit('result', { deleted, outputFilePaths: [] }); return;
+    }
+    if (payload.batchMode) {
+      const checkpointPath = path.join(path.dirname(outputFiles[0]), 'batch-state.json');
+      let state = await fs.readFile(checkpointPath, 'utf8').then(JSON.parse).catch(error => { if (error.code === 'ENOENT') return {}; throw error; });
+      const save = async value => { await fs.writeFile(checkpointPath, JSON.stringify(value, null, 2), 'utf8'); if (value.url) emit('progress', {conversationUrl:value.url,text:'同一会话已下载 '+value.downloaded.length+'/'+outputFiles.length+' 张'}); };
+      const result = await runImageBatch({ outputFiles, state, save, ops: {
+        open: async value => {
+          const existing = value.url || payload.conversationUrl;
+          if (existing) { if (!/^https:\/\/chatgpt\.com\/c\/[a-f0-9-]{36}$/i.test(existing)) throw new Error('无效会话链接'); await session.page.goto(existing, {waitUntil:'domcontentloaded'}); await waitForComposer(session.page); }
+          else await openNewChat(session.page, baseUrl, {tracePath});
+        },
+        url: async () => session.page.url(),
+        submitInitial: async () => {
+          if (!payload.conversationUrl) await attachInputFiles(session.page, (payload.referenceFiles || []).map(value=>({type:'local_path',value})), {inputKind:'image',tracePath});
+          const prompt = buildImageGenerationSubmissionPrompt({prompt:payload.imagePrompt,imageCount:outputFiles.length,attachedReferenceImageCount:(payload.referenceFiles||[]).length,attachedPromptFileCount:0,referenceRoleMode:payload.referenceRoleMode});
+          await sendComposerMessage(session.page, prompt, {tracePrefix:'batch',onTrace:(event,data)=>writeTrace(tracePath,event,data)});
+        },
+        collect: async remaining => {
+          const started = Date.now(); let signature = ''; let stableSince = Date.now(); let latest = [];
+          while (Date.now() - started < Math.max(420000, remaining * 120000)) {
+            await ensureNoVisibleWorkflowErrors(session.page);
+            latest = await getGeneratedImageSources(session.page);
+            const current = latest.map(i=>i.src).join('|');
+            if (signature !== current) { signature = current; stableSince = Date.now(); }
+            const busy = await isGenerationBusy(session.page) || await session.page.evaluate(() => {
+              const id=location.pathname.split('/')[2];
+              return Array.from(document.querySelectorAll('[data-talvt-turn-state="in_progress"], [data-talvt-turn-state="streaming"]')).some(e=>e.closest('[data-chatgpt-conversation-selection-target]')?.getAttribute('data-chatgpt-conversation-selection-target')===id);
+            });
+            const fresh = latest.filter(i=>!state.seen?.includes(i.src));
+            if (fresh.length >= remaining && !busy) return fresh;
+            if (fresh.length && !busy && Date.now()-stableSince >= 30000) return fresh;
+            if (!fresh.length && state.downloaded.length && !busy && Date.now()-stableSince >= 10000) return [];
+            await session.page.waitForTimeout(2500);
+          }
+          return latest.filter(i=>!state.seen?.includes(i.src));
+        },
+        download: async (image, target) => { await downloadImageFromPage(session.page,image,target); return createHash('sha256').update(await fs.readFile(target)).digest('hex'); },
+        continue: async (done,total) => {
+          emit('progress',{text:'同一会话已保存 '+done+'/'+total+' 张，正在补齐剩余图片'});
+          await sendComposerMessage(session.page, '已成功下载前 '+done+' 张。请继续使用图像生成工具生成第 '+(done+1)+' 至第 '+total+' 张，共 '+(total-done)+' 个独立图片文件。不要重复已生成图片，按原要求保持每张不同的背景设计。以下是完整编号要求，请只执行尚未完成的编号：\n'+payload.imagePrompt, {tracePrefix:'batch-continue',onTrace:(event,data)=>writeTrace(tracePath,event,data)});
+        }
+      }});
+      emit('result', {...result,downloadMethod:'same-conversation-batch',tracePath}); return;
+    }
     if (payload.resumeImageUrl) {
       if (!/^https:\/\/chatgpt\.com\/c\//.test(payload.resumeImageUrl)) throw new Error('恢复链接必须是ChatGPT对话');
       await session.page.goto(payload.resumeImageUrl, { waitUntil: 'domcontentloaded' });

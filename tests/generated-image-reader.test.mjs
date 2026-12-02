@@ -4,3 +4,9 @@ test('new user attachment blobs are excluded while generated galleries in the sa
  for(const i of window.document.images){Object.defineProperties(i,{naturalWidth:{value:1024},naturalHeight:{value:1536}});i.getBoundingClientRect=()=>({width:200,height:300});}
  const result=vm.runInNewContext('('+readGeneratedImagesFromDocument.toString()+')()',{document:window.document});assert.equal(result.length,1);assert.equal(result[0].src,'blob:generated');
 });
+
+test('cached galleries belonging to another conversation are rejected',()=>{
+ const {window}=new JSDOM('<div data-chatgpt-conversation-selection-target="old"><div data-testid="generated-image-gallery"><img src="blob:old"></div></div><div data-chatgpt-conversation-selection-target="current"><div data-testid="generated-image-gallery"><img src="blob:new"></div></div>');
+ for(const i of window.document.images){Object.defineProperties(i,{naturalWidth:{value:1024},naturalHeight:{value:1536}});i.getBoundingClientRect=()=>({width:200,height:300});}
+ const result=vm.runInNewContext('('+readGeneratedImagesFromDocument.toString()+')()',{document:window.document,location:{pathname:'/c/current'}});assert.equal(result.length,1);assert.equal(result[0].src,'blob:new');
+});

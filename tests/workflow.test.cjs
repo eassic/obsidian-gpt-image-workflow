@@ -62,7 +62,7 @@ test('two-stage task writes prompts and result, malformed response stops before 
   const report = await fs.readFile(path.join(job.outputPath, '结果.md'), 'utf8');
   assert.match(report, /file:/); assert.match(report, /正文/);
   const externalRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'gpt-web-external-output-'));
-  const external = { ...job, id: 'outside-vault', outputPath: undefined, copyComplete:false, imagePaths:[], status: 'queued', options: flow.normalizeOptions({ stripMetadata: false, outputFolder: externalRoot }) };
+  const external = { ...job, id: 'outside-vault', outputPath: undefined, copyComplete:false, imagePaths:[], imageHashes:[], status: 'queued', options: flow.normalizeOptions({ stripMetadata: false, outputFolder: externalRoot }) };
   plugin.state.queue = [external];
   await plugin.drain();
   assert.equal(external.status, 'succeeded');
@@ -130,9 +130,15 @@ test('folder reference reservation persists exact 5-file batches and preview con
   await fs.rm(folder,{recursive:true});
 });
 
-test('five outputs require five separate image submissions and resume without regenerating completed files', async()=>{
- const root=await fs.mkdtemp(path.join(os.tmpdir(),'sequential-images-'));const plugin=new Plugin();plugin.root=()=>root;plugin.persist=async()=>{};plugin.refresh=()=>{};plugin.app={vault:{create:async(f,text)=>fs.writeFile(path.join(root,f),text)}};
- const job={id:'sequential',title:'batch',options:flow.normalizeOptions({count:5,stripMetadata:false}),references:['a','b','c','d','e'],context:'source',status:'queued'};plugin.state={queue:[job]};let copies=0;const attempts=[];let fail=true;
- plugin.runWorker=async(j,mode,payload)=>{if(mode==='copy'){copies++;return {copyResponse:JSON.stringify({文案列表:Array.from({length:5},(_,i)=>({正文文案:'正文'+i,图片提示词:'视觉'+i}))})};}const i=j.imageStageIndex;attempts.push(i);assert.equal(payload.outputFiles.length,1);assert.deepEqual(payload.referenceFiles,[job.references[i]]);if(i===2&&fail){fail=false;throw Error('interrupted');}await fs.writeFile(payload.outputFiles[0],Buffer.alloc(30,i));return{outputFilePaths:payload.outputFiles};};
- await plugin.drain();assert.equal(job.status,'failed');assert.equal(job.imagePaths.length,2);const firstPaths=[...job.imagePaths];job.status='queued';plugin.paused=false;await plugin.drain();assert.equal(job.status,'succeeded');assert.equal(copies,1);assert.deepEqual(attempts,[0,1,2,2,3,4]);assert.deepEqual(job.imagePaths.slice(0,2),firstPaths);assert.equal(new Set(job.imagePaths).size,5);for(const f of job.imagePaths)await fs.access(f);
+test('five-image batch reuses copy conversation and publishes five distinct PNG files', async()=>{
+ const root=await fs.mkdtemp(path.join(os.tmpdir(),'batch-images-'));const plugin=new Plugin();plugin.root=()=>root;plugin.persist=async()=>{};plugin.refresh=()=>{};plugin.app={vault:{create:async(f,text)=>fs.writeFile(path.join(root,f),text)}};
+ const job={id:'batch',title:'batch',options:flow.normalizeOptions({count:5,stripMetadata:false,deleteChatsAfterDownload:false}),references:['a','b','c','d','e'],context:'source',status:'queued'};plugin.state={queue:[job]};let copies=0,images=0;
+ plugin.runWorker=async(j,mode,payload)=>{if(mode==='copy'){copies++;return {conversationUrl:'https://chatgpt.com/c/11111111-1111-1111-1111-111111111111',copyResponse:JSON.stringify({文案列表:Array.from({length:5},(_,i)=>({正文文案:'正文'+i,图片提示词:'视觉'+i}))})};}images++;assert.equal(payload.batchMode,true);assert.equal(payload.conversationUrl,job.copyConversationUrl);assert.equal(payload.outputFiles.length,5);for(let i=0;i<5;i++)await fs.writeFile(payload.outputFiles[i],Buffer.alloc(30,i));return{outputFilePaths:payload.outputFiles,conversationUrl:payload.conversationUrl};};
+ await plugin.drain();assert.equal(job.status,'succeeded');assert.equal(copies,1);assert.equal(images,1);assert.equal(new Set(job.imagePaths).size,5);
 });
+
+test('chat cleanup refuses missing or duplicate local images before invoking deletion', async()=>{const plugin=new Plugin();let calls=0;plugin.runWorker=async()=>{calls++;return {deleted:[]}};plugin.persist=async()=>{};await assert.rejects(plugin.cleanupTaskConversations({options:{count:2},imagePaths:[]}),/数量/);assert.equal(calls,0);});
+
+test('cleanup finds user-renamed image by saved hash and deletes only after validation', async()=>{const crypto=require('node:crypto');const root=await fs.mkdtemp(path.join(os.tmpdir(),'renamed-artifact-'));const bytes=Buffer.concat([Buffer.from('89504e470d0a1a0a','hex'),Buffer.alloc(200)]);const renamed=path.join(root,'sph-renamed.png');await fs.writeFile(renamed,bytes);const plugin=new Plugin();plugin.persist=async()=>{};let calls=0;plugin.runWorker=async(j,mode)=>{assert.equal(mode,'cleanup');calls++;return{deleted:['owned-id']}};const job={options:{count:1},imagePaths:[path.join(root,'original.png')],imageHashes:[crypto.createHash('sha256').update(bytes).digest('hex')],conversationUrls:['owned']};await plugin.cleanupTaskConversations(job);assert.equal(calls,1);assert.equal(job.imagePaths[0],renamed);});
+
+test('ten requested images receive ten distinct assigned background treatments',()=>{const items=Array.from({length:10},(_,i)=>({imagePrompt:'设计',exactText:'文案'+i}));const prompt=flow.buildImagePrompt({visualSeed:3},items,0);const variants=[...prompt.matchAll(/本张背景方案：([^\n]+)/g)].map(m=>m[1]);assert.equal(variants.length,10);assert.equal(new Set(variants).size,10);assert.match(prompt,/左侧 5% 和右侧 5%/);});

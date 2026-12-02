@@ -7,7 +7,7 @@ export function buildImageGenerationSubmissionPrompt({ prompt, imageCount, attac
     else reference = `参考图按序对应输出图；参考图少于 ${count} 张时循环对应，多余参考图忽略。`;
   }
   return [
-    `请使用图像生成工具生成 ${count} 个独立 PNG 图片文件，每次 1 张，分 ${count} 次生成。直接出图，不要只描述，不要拼图、长图、九宫格。`,
+    `请使用图像生成工具生成 ${count} 个独立 PNG 图片文件，尽可能在一次图像生成操作中完成整批；若工具单次数量受限，在本会话继续补齐。直接出图，不要只描述，不要拼图、长图、九宫格。`,
     attachedPromptFileCount > 0 ? '请完整读取所附生图提示词文本文件，并严格执行其中的图文要求。' : '',
     reference, prompt,
   ].filter(Boolean).join('\n\n');

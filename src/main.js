@@ -193,6 +193,7 @@ module.exports = class GptWebBatchImages extends Plugin {
   }
   async enqueue(raw, source = '手动') {
     const options = await this.liveOptions(raw);
+    options.visualSeed = Math.floor(Math.random() * 10);
     if (!options.prompt.trim() && !options.notePaths.length) throw new Error('请填写任务要求或选择笔记');
     await this.checkRuntime();
     const context = await this.context(options), references = await this.references(options, true);
@@ -232,7 +233,7 @@ module.exports = class GptWebBatchImages extends Plugin {
             debugPort: 9333, profileDir: this.profile(), enforceDedicatedHiddenBrowser: false },
           tracePath: path.join(taskFolder, `${mode}-trace.jsonl`), outputFiles: [], ...extra,
         } });
-        if (message.type === 'progress') { job.phase = (mode === 'image' ? '第 ' + ((job.imageStageIndex || 0) + 1) + '/' + job.options.count + ' 张 · ' : '') + (message.text || message.phase); this.refresh(); }
+        if (message.type === 'progress') { if (message.conversationUrl) job.conversationUrls = [...new Set([...(job.conversationUrls || []),message.conversationUrl])]; job.phase = (mode === 'image' ? '第 ' + ((job.imageStageIndex || 0) + 1) + '/' + job.options.count + ' 张 · ' : '') + (message.text || message.phase); this.refresh(); }
         if (message.type === 'error') finish(new Error(message.error));
         if (message.type === 'result') finish(null, message);
       });
@@ -271,31 +272,33 @@ module.exports = class GptWebBatchImages extends Plugin {
         : await this.runWorker(job, 'copy', { copyPrompt, resumeCopyUrl: job.resumeCopyUrl }, absolute);
       if (job.removed) throw new Error('任务已从队列移除');
       await fs.writeFile(path.join(absolute, 'copy-response.txt'), copy.copyResponse, 'utf8');
-      job.copyComplete = true; await this.persist();
+      job.copyComplete = true;
+      if (copy.conversationUrl) { job.copyConversationUrl = copy.conversationUrl; job.conversationUrls = [...new Set([...(job.conversationUrls || []), copy.conversationUrl])]; }
+      await this.persist();
       const items = parseCopyItems(copy.copyResponse, job.options.count, job.options);
       const imagePrompt = buildImagePrompt(job.options, items, job.references.length);
       await fs.writeFile(path.join(absolute, 'image-prompt.txt'), imagePrompt, 'utf8');
       job.phase = '文案已读取，正在提交图片生成'; await this.persist(); this.refresh();
       const outputs = items.map((_, index) => path.join(absolute, `image-${index + 1}.png`));
       job.imagePaths ||= [];
+      const pending = items.map((_,index)=>index).filter(index=>!job.imagePaths[index]);
+      if (pending.length) {
+        const pendingPrompt = imagePrompt;
+        const result = await this.runWorker(job, 'image', { batchMode:true, imagePrompt:pendingPrompt, outputFiles:outputs, referenceFiles:job.references, conversationUrl:job.copyConversationUrl }, absolute);
+        if (result.conversationUrl) job.conversationUrls = [...new Set([...(job.conversationUrls || []),result.conversationUrl])];
+        if (result.outputFilePaths?.length !== items.length) throw new Error('下载数量不符，保留会话以便继续');
+        await this.persist();
+      }
       for (let index = 0; index < items.length; index++) {
         if (job.removed) throw new Error('任务已从队列移除');
         if (job.imagePaths[index]) { await fs.access(job.imagePaths[index]); continue; }
-        const references = !job.references.length ? [] : job.options.countMode === 'source-minus-template'
-          ? [job.references[0], job.references[index + 1]]
-          : job.options.referenceRoleMode === 'template-and-style-source'
-            ? [...new Set([job.references[0], job.references[(index + 1) % job.references.length]])]
-            : [job.references[index % job.references.length]];
-        const singlePrompt = buildImagePrompt(job.options, [items[index]], references.length);
-        await fs.writeFile(path.join(absolute, 'image-prompt-' + (index + 1) + '.txt'), singlePrompt, 'utf8');
-        job.imageStageIndex = index;
-        job.phase = '正在生成第 ' + (index + 1) + '/' + items.length + ' 张'; await this.persist(); this.refresh();
-        const result = await this.runWorker(job, 'image', { imagePrompt: singlePrompt, outputFiles: [outputs[index]], referenceFiles: references, resumeImageUrl: index === 0 ? job.resumeImageUrl : undefined }, absolute);
-        if (job.removed) throw new Error('任务已从队列移除');
-        if (result.outputFilePaths?.length !== 1) throw new Error('第 ' + (index + 1) + ' 张下载数量不符');
         const bytes = await fs.readFile(outputs[index]);
         if (bytes.length < 20) throw new Error('下载图片为空');
         if (job.options.stripMetadata) await fs.writeFile(outputs[index], stripPngMetadata(bytes));
+        job.imageHashes ||= [];
+        const imageHash = createHash('sha256').update(await fs.readFile(outputs[index])).digest('hex');
+        if (job.imageHashes.some((hash, i) => i !== index && hash === imageHash)) throw new Error('第 ' + (index + 1) + ' 张与已完成图片重复，已停止保存');
+        job.imageHashes[index] = imageHash;
         const stem = imageFileStem();
         for (let suffix = 1; ; suffix++) {
           const destination = path.join(imageFolder, stem + (suffix === 1 ? '' : '-' + suffix) + '.png');
@@ -309,8 +312,9 @@ module.exports = class GptWebBatchImages extends Plugin {
         ...items.map((item, index) => `## ${item.title || `图片 ${index + 1}`}\n\n${item.exactText}\n\n${item.imagePrompt}\n\n![图片 ${index + 1}](${require('node:url').pathToFileURL(job.imagePaths[index]).href})`),
         '## 本次图片提示词', '```text', imagePrompt, '```'].join('\n\n');
       if (job.removed) throw new Error('任务已从队列移除');
-      if (inVault) await this.app.vault.create(normalizePath(`${relative}/结果.md`), report);
+      if (inVault) { const reportPath = normalizePath(`${relative}/结果.md`); const existing = this.app.vault.getAbstractFileByPath?.(reportPath); if (existing) await this.app.vault.modify(existing, report); else await this.app.vault.create(reportPath, report); }
       else await fs.writeFile(path.join(absolute, '结果.md'), report, 'utf8');
+      if (job.options.deleteChatsAfterDownload && job.conversationUrls?.length) { try { await this.cleanupTaskConversations(job); } catch(error) { job.cleanupError = error.message; } }
       job.status = 'succeeded'; job.phase = `已保存 ${outputs.length} 张图片`; new Notice(`${job.title}：生成完成`);
     } catch (error) {
       job.status = 'failed'; job.error = error.message; this.paused = true;
@@ -319,6 +323,33 @@ module.exports = class GptWebBatchImages extends Plugin {
       job.completedAt = new Date().toISOString(); this.running = false;
       await this.persist(); this.refresh(); if (!this.stopped) void this.drain();
     }
+  }
+  async cleanupTaskConversations(job) {
+    if (job.imagePaths?.length !== job.options.count) throw new Error('图片数量未核验，不能删除会话');
+    const hashes = [];
+    for (let index = 0; index < job.imagePaths.length; index++) {
+      let file = job.imagePaths[index];
+      let bytes;
+      try { bytes = await fs.readFile(file); }
+      catch (error) {
+        if (error.code !== 'ENOENT' || !job.imageHashes?.[index]) throw error;
+        const folder = path.dirname(file);
+        for (const entry of await fs.readdir(folder, {withFileTypes:true})) {
+          if (!entry.isFile() || !/\.(png|jpe?g)$/i.test(entry.name)) continue;
+          const candidate = path.join(folder,entry.name), content = await fs.readFile(candidate);
+          if (createHash('sha256').update(content).digest('hex') === job.imageHashes[index]) { file=candidate; bytes=content; job.imagePaths[index]=candidate; break; }
+        }
+        if (!bytes) throw new Error('已保存图片找不到或内容已更改，保留GPT会话');
+      }
+      if (bytes.subarray(0,8).toString('hex') !== '89504e470d0a1a0a' || bytes.length < 100) throw new Error('本地PNG未核验，不能删除会话');
+      const hash = createHash('sha256').update(bytes).digest('hex');
+      if (job.imageHashes?.[index] && job.imageHashes[index] !== hash) throw new Error('成品内容已更改，保留GPT会话');
+      hashes.push(hash);
+    }
+    if (new Set(hashes).size !== job.options.count) throw new Error('成品图片重复，不能删除会话');
+    const pending = (job.conversationUrls || []).filter(url => !job.conversationsDeleted?.includes(url.split('/').pop()));
+    const result = pending.length ? await this.runWorker(job, 'cleanup', {conversationUrls:pending}, job.outputPath) : {deleted:[]};
+    job.conversationsDeleted = [...new Set([...(job.conversationsDeleted || []),...result.deleted])]; delete job.cleanupError; await this.persist();
   }
   async deleteQueueItem(id) {
     const job = this.state.queue.find(item => item.id === id);
@@ -449,6 +480,7 @@ class ImageView extends ItemView {
     field('成品图片输出目录（支持任意本地文件夹）', 'outputFolder');
     this.action(el, '选择输出文件夹…', () => plugin.pickOutputFolder());
     el.createEl('small', { text: '可选择任意盘符或共享目录；手动填写相对路径时，以当前仓库为起点。成品 PNG 直接保存到所选目录根部，不建子文件夹；提示词、文案、结果和日志仅保存在仓库内 GPT网页批量生图下的独立任务文件夹。' });
+    new Setting(el).setName('下载核验成功后删除本任务 GPT 会话').setDesc('全部图片已保存且数量、格式和去重校验通过后才删除；失败时保留会话。不删除其他聊天。').addToggle(toggle => toggle.setValue(options.deleteChatsAfterDownload).onChange(async value => { options.deleteChatsAfterDownload = value; await plugin.persist(); }));
     new Setting(el).setName('下载后清理 PNG 文字/EXIF 元数据').setDesc('不修改图片像素，不移除可见水印。').addToggle(toggle => toggle.setValue(options.stripMetadata).onChange(async value => { options.stripMetadata = value; await plugin.persist(); }));
 
     const details = el.createEl('details'); details.createEl('summary', { text: '提示词模板与预览' });
@@ -487,6 +519,8 @@ class ImageView extends ItemView {
     el.createEl('small', { text: '删除队列记录会保留已生成文件。停止执行仅中止本地任务等待，不撤销 ChatGPT 已开始的生成。' });
     state.queue.slice(-30).reverse().forEach(job => {
       const row = el.createDiv({ cls: 'gpt-web-job' }); row.createEl('div', { text: `${job.title} · ${job.status} · ${job.phase || ''}` });
+      if (job.cleanupError) row.createEl('div', { text:'图片已保存；会话清理失败：'+job.cleanupError });
+      if (job.status === 'succeeded' && job.conversationUrls?.length && (job.conversationsDeleted?.length || 0) < new Set(job.conversationUrls).size) this.action(row, '删除本任务 GPT 会话', async()=>{ await plugin.cleanupTaskConversations(job); this.render(); });
       if (job.error) row.createEl('div', { text: job.error });
       if (job.references?.length) row.createEl('small', { text: '本次上传 ' + job.references.length + ' 张参考图：' + job.references.map(file => path.basename(file)).join('；') });
       if (job.outputPath) this.action(row, '打开任务目录', () => require('electron').shell.openPath(resolveOutputFolder(plugin.root(), job.outputPath)));
