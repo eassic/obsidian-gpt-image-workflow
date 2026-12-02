@@ -33,6 +33,13 @@ export async function gotoWithSingleRetry(page, url, options = {}) {
       return;
     } catch (error) {
       lastError = error;
+      if (/Timeout/i.test(error.name || error.message) && typeof page.locator === 'function') {
+        const expected=new URL(url), actual=new URL(page.url());
+        const ready=await page.locator('form [contenteditable="true"]:visible,form textarea:visible').first().isVisible().catch(()=>false);
+        if (actual.origin===expected.origin && actual.pathname===expected.pathname && ready) {
+          await emitTrace(options, tracePrefix+':goto-ready-after-timeout', {url}); return;
+        }
+      }
       if (attempt >= 2) break;
       await emitTrace(options, `${tracePrefix}:goto-retry`, {
         attempt,

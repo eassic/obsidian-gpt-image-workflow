@@ -58,7 +58,7 @@ function validateConcreteTable(text, index) {
   const headerIndex = lines.findIndex(line => /公司名称/.test(line) && /注册资金/.test(line) && /转让价/.test(line));
   if (headerIndex < 0) throw new Error(`第 ${index} 张缺少完整表头`);
   const headers = split(lines[headerIndex]);
-  const columns = ['地区', '公司名称', '年限', '注册资金', '转让价'].map(name => headers.indexOf(name));
+  const columns = ['地区', '公司名称', '年限', '注册资金', '转让价'].map(name => name === '年限' ? headers.findIndex(header => ['年限','成立年份','成立年限','注册年份'].includes(header)) : headers.indexOf(name));
   if (columns.some(column => column < 0)) throw new Error(`第 ${index} 张表头必须包含地区、公司名称、年限、注册资金、转让价`);
   const rows = lines.slice(headerIndex + 1).map(split).filter(cells => cells.length === headers.length && /深圳|广州/.test(cells[columns[0]]));
   if (rows.length < 10 || rows.length > 12) throw new Error(`第 ${index} 张必须有10到12行完整数据，实际${rows.length}行`);

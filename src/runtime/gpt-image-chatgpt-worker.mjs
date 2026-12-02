@@ -1,3 +1,4 @@
+import { waitForAttachment } from './attachment-wait.mjs';
 import { createHash } from 'node:crypto';
 import { runImageBatch } from './batch-runner.mjs';
 import { deleteTaskConversations } from './conversation-cleanup.mjs';
@@ -113,7 +114,7 @@ async function loadPlaywright() {
 
 async function connectToDebugBrowser(chromium, debugPort, onError) {
   try {
-    return await chromium.connectOverCDP(`http://127.0.0.1:${debugPort}`);
+    return await chromium.connectOverCDP(`http://127.0.0.1:${debugPort}`, {timeout:15000});
   } catch (error) {
     onError?.(error);
     return null;
@@ -753,10 +754,6 @@ async function waitForAssistantTurn(page, beforeAssistantCount, timeoutMs, optio
   throw new Error(`等待 ChatGPT 响应超时，最后读取到：${latestText.slice(0, 500)}`);
 }
 
-async function readPageText(page) {
-  return page.evaluate(() => document.body.innerText).catch(() => '');
-}
-
 async function readVisibleWorkflowErrors(page) {
   const texts = await page.evaluate(() => {
     const isVisible = (element) => {
@@ -806,14 +803,14 @@ async function ensureNoVisibleWorkflowErrors(page, options = {}) {
 
 async function waitForGenerationIdle(page, timeoutMs, options = {}) {
   const startedAt = Date.now();
-  let lastText = await readPageText(page);
+  let lastText = await readLatestAssistantMessage(page);
   let stableChecks = 0;
   let lastHeartbeatAt = 0;
 
   while (Date.now() - startedAt < timeoutMs) {
     await ensureNoVisibleWorkflowErrors(page, options);
     await page.waitForTimeout(2500);
-    const currentText = await readPageText(page);
+    const currentText = await readLatestAssistantMessage(page);
     const busy = await isGenerationBusy(page);
     lastHeartbeatAt = await maybeWriteWaitHeartbeat(options.tracePath, options.heartbeatEvent, lastHeartbeatAt, {
       waitKind: 'generation-idle',
@@ -864,31 +861,7 @@ async function countVisibleAttachmentPreviews(page) {
 }
 
 async function waitForAttachmentAccepted(page, beforeAttachmentCount, expectedCount, timeoutMs, inputKind, expectedFilename) {
-  const startedAt = Date.now();
-  const requiredCount = inputKind === 'image' ? expectedCount : Math.min(expectedCount, 1);
-  while (Date.now() - startedAt < timeoutMs) {
-    await page.waitForTimeout(1000);
-    const currentAttachmentCount = inputKind === 'image'
-      ? await countVisibleImageAttachmentPreviews(page)
-      : await countVisibleAttachmentPreviews(page);
-    const state = await page.evaluate(readComposerAttachments);
-    const namedFileAccepted = inputKind === 'file' && expectedFilename && state.names.includes(expectedFilename);
-    if (!state.busy && (namedFileAccepted || currentAttachmentCount >= beforeAttachmentCount + requiredCount)) {
-      await page.waitForTimeout(1500);
-      return;
-    }
-  }
-  const currentAttachmentCount = inputKind === 'image'
-    ? await countVisibleImageAttachmentPreviews(page)
-    : await countVisibleAttachmentPreviews(page);
-  const uploadErrors = await readVisibleUploadErrors(page);
-  throw new Error([
-    inputKind === 'image'
-      ? '参考图上传后没有检测到图片预览，已停止发送生图提示词。'
-      : '提示词文件上传后没有检测到附件预览，已停止发送生图提示词。',
-    `预期新增：${requiredCount}，上传前预览数：${beforeAttachmentCount}，当前预览数：${currentAttachmentCount}`,
-    uploadErrors.length > 0 ? `页面报错：${uploadErrors.join(' | ')}` : '',
-  ].filter(Boolean).join('\n'));
+  return waitForAttachment(page,{inputKind,beforeCount:beforeAttachmentCount,expectedCount,timeoutMs,filename:expectedFilename});
 }
 
 async function readVisibleUploadErrors(page) {
@@ -955,9 +928,14 @@ async function attachInputFiles(page, inputFiles, options = {}) {
       });
       try {
         const fileInput = await resolveUploadInput(page, { inputKind });
-        await fileInput.setInputFiles([uploadPath], { timeout: 120000 });
+        try { await fileInput.setInputFiles([uploadPath], { timeout: 120000 }); }
+        catch(error) {
+          if (!/Timeout/i.test(error.name || error.message)) throw error;
+          await waitForAttachmentAccepted(page, attachmentCount, 1, 5000, inputKind, path.basename(uploadPath));
+        }
         await waitForAttachmentAccepted(page, attachmentCount, 1, 180000, inputKind, path.basename(uploadPath));
-        attachmentCount += inputKind === 'image' ? 1 : 1;
+        attachmentCount += 1;
+        emit('progress', {text:'已确认上传 '+(index+1)+'/'+candidates.length+' 个'+(inputKind==='image'?'参考图':'提示词附件')});
         const uploadErrors = await readVisibleUploadErrors(page);
         await writeTrace(tracePath, 'attachment-upload:success', {
           inputKind,
@@ -1085,7 +1063,7 @@ async function waitForNewGeneratedImages(page, beforeImageSources, expectedCount
 
 async function downloadImageFromPage(page, imageSource, outputFilePath) {
   const dataUrl = await page.evaluate(async (src) => {
-    const response = await fetch(src);
+    const response = await fetch(src, {signal:AbortSignal.timeout(120000)});
     if (!response.ok) throw new Error(`图片下载失败: ${response.status}`);
     let blob = await response.blob();
     if (blob.type !== 'image/png') {
@@ -1406,7 +1384,7 @@ async function runBrowserTask(payload) {
   try {
     if (mode === 'copy' && payload.resumeCopyUrl) {
       if (!/^https:\/\/chatgpt\.com\/c\//.test(payload.resumeCopyUrl)) throw new Error('恢复链接必须是 ChatGPT 对话');
-      await session.page.goto(payload.resumeCopyUrl, { waitUntil: 'domcontentloaded' });
+      await gotoWithSingleRetry(session.page, payload.resumeCopyUrl);
       const waitOptions = { tracePath, traceEvent: 'copy:page-error', heartbeatEvent: 'copy:wait-heartbeat' };
       await waitForGenerationIdle(session.page, 480000, waitOptions);
       const copyResponse = await waitForLatestAssistantJson(session.page, 480000, waitOptions);
@@ -1487,7 +1465,7 @@ async function runBrowserTask(payload) {
         requireSingleReply: true,
         open: async value => {
           const existing = value.url || payload.conversationUrl;
-          if (existing) { if (!/^https:\/\/chatgpt\.com\/c\/[a-f0-9-]{36}$/i.test(existing)) throw new Error('无效会话链接'); await session.page.goto(existing, {waitUntil:'domcontentloaded'}); await waitForComposer(session.page); }
+          if (existing) { if (!/^https:\/\/chatgpt\.com\/c\/[a-f0-9-]{36}$/i.test(existing)) throw new Error('无效会话链接'); if (session.page.url() !== existing) await gotoWithSingleRetry(session.page, existing);  await waitForComposer(session.page); }
           else await openNewChat(session.page, baseUrl, {tracePath});
         },
         url: async () => session.page.url(),
@@ -1501,7 +1479,7 @@ async function runBrowserTask(payload) {
           await sendComposerMessage(session.page, prompt, {tracePrefix:'batch',onTrace:(event,data)=>writeTrace(tracePath,event,data)});
         },
         collect: async remaining => {
-          const started = Date.now(); let signature = ''; let stableSince = Date.now(); let latest = [];
+          const started = Date.now(); let signature = ''; let stableSince = Date.now(); let latest = []; let lastProgress = 0;
           while (Date.now() - started < Math.max(420000, remaining * 120000)) {
             await ensureNoVisibleWorkflowErrors(session.page);
             latest = await getGeneratedImageSources(session.page);
@@ -1512,6 +1490,7 @@ async function runBrowserTask(payload) {
               return Array.from(document.querySelectorAll('[data-talvt-turn-state="in_progress"], [data-talvt-turn-state="streaming"]')).some(e=>e.closest('[data-chatgpt-conversation-selection-target]')?.getAttribute('data-chatgpt-conversation-selection-target')===id);
             });
             const fresh = latest.filter(i=>!state.seen?.includes(i.src));
+            if (Date.now()-lastProgress >= 15000) { lastProgress=Date.now(); emit('progress',{text:'正在等待本次回复，已检测 '+(state.downloaded.length+fresh.length)+'/'+outputFiles.length+' 张'+(busy?'（仍在生成）':''),conversationUrl:state.url}); await writeTrace(tracePath,'batch:generation-heartbeat',{detected:state.downloaded.length+fresh.length,expected:outputFiles.length,busy,waitedMs:Date.now()-started}); }
             if (fresh.length >= remaining && !busy) return fresh;
             if (fresh.length && !busy && Date.now()-stableSince >= 30000) return fresh;
             if (!fresh.length && state.downloaded.length && !busy && Date.now()-stableSince >= 10000) return [];
@@ -1529,7 +1508,7 @@ async function runBrowserTask(payload) {
     }
     if (payload.resumeImageUrl) {
       if (!/^https:\/\/chatgpt\.com\/c\//.test(payload.resumeImageUrl)) throw new Error('恢复链接必须是ChatGPT对话');
-      await session.page.goto(payload.resumeImageUrl, { waitUntil: 'domcontentloaded' });
+      await gotoWithSingleRetry(session.page, payload.resumeImageUrl);
       const images = await waitForNewGeneratedImages(session.page, [], outputFiles.length, Math.max(420000, outputFiles.length * 120000), { tracePath });
       for (let index = 0; index < images.length; index++) await downloadImageFromPage(session.page, images[index], outputFiles[index]);
       emit('result', { outputFilePaths: outputFiles, downloadMethod: 'existing-conversation', tracePath });

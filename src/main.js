@@ -216,12 +216,14 @@ module.exports = class GptWebBatchImages extends Plugin {
       });
       this.child = child;
       let settled = false, errors = '';
-      const timer = setTimeout(() => finish(new Error('阶段超时。请检查 ChatGPT 及任务目录，避免直接重复生成。')), mode === 'copy' ? 10 * 60000 : 25 * 60000);
+      let timer, lastProgress;
+      const armTimeout = () => { clearTimeout(timer); timer = setTimeout(() => finish(new Error('阶段长时间没有新进展，已暂停并保留断点；请检查网页，避免重复生成。')), mode === 'copy' ? 10 * 60000 : 25 * 60000); };
       const finish = (error, result) => {
         if (settled) return; settled = true; clearTimeout(timer); child.kill();
         if (this.child === child) this.child = null;
         if (error) reject(error); else resolve(result);
       };
+      armTimeout();
       child.stderr.on('data', data => { errors = (errors + data).slice(-2000); });
       child.on('error', error => finish(error));
       child.on('exit', code => finish(new Error(`执行器退出 (${code}) ${errors}`)));
@@ -233,7 +235,7 @@ module.exports = class GptWebBatchImages extends Plugin {
             debugPort: 9333, profileDir: this.profile(), enforceDedicatedHiddenBrowser: false },
           tracePath: path.join(taskFolder, `${mode}-trace.jsonl`), outputFiles: [], ...extra,
         } });
-        if (message.type === 'progress') { if (message.conversationUrl) job.conversationUrls = [...new Set([...(job.conversationUrls || []),message.conversationUrl])]; job.phase = (mode === 'image' ? '第 ' + ((job.imageStageIndex || 0) + 1) + '/' + job.options.count + ' 张 · ' : '') + (message.text || message.phase); this.refresh(); }
+        if (message.type === 'progress') { const key = message.text || message.phase; if (key && key !== lastProgress) { lastProgress = key; armTimeout(); } if (message.conversationUrl) job.conversationUrls = [...new Set([...(job.conversationUrls || []),message.conversationUrl])]; job.phase = (mode === 'image' && !extra.batchMode ? '第 ' + ((job.imageStageIndex || 0) + 1) + '/' + job.options.count + ' 张 · ' : '') + (message.text || message.phase); this.refresh(); }
         if (message.type === 'error') finish(new Error(message.error));
         if (message.type === 'result') finish(null, message);
       });
@@ -318,7 +320,8 @@ module.exports = class GptWebBatchImages extends Plugin {
       if (job.options.deleteChatsAfterDownload && job.conversationUrls?.length) { try { await this.cleanupTaskConversations(job); } catch(error) { job.cleanupError = error.message; } }
       job.status = 'succeeded'; job.phase = `已保存 ${outputs.length} 张图片`; new Notice(`${job.title}：生成完成`);
     } catch (error) {
-      job.status = 'failed'; job.error = error.message; this.paused = true;
+      job.status = 'failed'; job.technicalError = error.message;
+      job.error = /填写ChatGPT当前输入框失败|locator\.fill/.test(error.message) ? '提示词填写未确认，任务已暂停；保留当前网页和断点，未重复发送。详细原因已记录在任务日志。' : String(error.message).replace(/\u001b\[[0-9;]*m/g,''); this.paused = true;
       if (!job.removed) new Notice(`生图失败，队列已暂停：${error.message}`, 12000);
     } finally {
       job.completedAt = new Date().toISOString(); this.running = false;
@@ -523,7 +526,7 @@ class ImageView extends ItemView {
       if (job.cleanupError) row.createEl('div', { text:'图片已保存；会话清理失败：'+job.cleanupError });
       if (job.status === 'succeeded' && job.conversationUrls?.length && (job.conversationsDeleted?.length || 0) < new Set(job.conversationUrls).size) this.action(row, '删除本任务 GPT 会话', async()=>{ await plugin.cleanupTaskConversations(job); this.render(); });
       if (job.error) row.createEl('div', { text: job.error });
-      if (job.references?.length) row.createEl('small', { text: '本次上传 ' + job.references.length + ' 张参考图：' + job.references.map(file => path.basename(file)).join('；') });
+      if (job.references?.length) row.createEl('small', { text: '本次选取 ' + job.references.length + ' 张参考图：' + job.references.map(file => path.basename(file)).join('；') });
       if (job.outputPath) this.action(row, '打开任务目录', () => require('electron').shell.openPath(resolveOutputFolder(plugin.root(), job.outputPath)));
       if (job.status === 'queued') this.action(row, '取消排队', async () => { job.status = 'cancelled'; await plugin.persist(); this.render(); });
       this.action(row, job.status === 'running' ? '停止并删除' : '删除记录', () => plugin.deleteQueueItem(job.id));

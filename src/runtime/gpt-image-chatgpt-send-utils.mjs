@@ -1,6 +1,8 @@
 import { readUserTurnCount, readGenerationBusy, readUserMessageKeys } from './message-state-reader.mjs';
-export async function waitForComposer(page) {
+export async function waitForComposer(page, { timeoutMs = 120000 } = {}) {
   const selectors = [
+    'form[data-chatgpt-composer] [data-composer-markdown][contenteditable="true"]',
+    'form [contenteditable="true"][role="textbox"]',
     '#prompt-textarea[contenteditable="true"]',
     '[contenteditable="true"][role="textbox"]',
     'div[contenteditable="true"]',
@@ -11,9 +13,9 @@ export async function waitForComposer(page) {
   ];
   const startedAt = Date.now();
 
-  while (Date.now() - startedAt < 120000) {
+  while (Date.now() - startedAt < timeoutMs) {
     for (const selector of selectors) {
-      const locator = page.locator(selector + ':visible').first();
+      const locator = page.locator(selector + ':not([readonly]):not([disabled]):visible').first();
       const count = await locator.count().catch(() => 0);
       if (count < 1) continue;
       const visible = await locator.isVisible().catch(() => false);
@@ -60,8 +62,9 @@ async function clickSendButton(page, timeoutMs) {
 
   while (Date.now() - startedAt < timeoutMs) {
     if ((await sendButton.isVisible().catch(() => false)) && (await sendButton.isEnabled().catch(() => false))) {
-      await sendButton.click();
-      return true;
+      try { await sendButton.click({timeout:Math.min(2000, Math.max(1,timeoutMs-(Date.now()-startedAt)))}); }
+      catch(error) { if (!/Timeout/i.test(error.name || error.message)) throw error; }
+      return true; // A timed-out click is checked against the new user message before any retry.
     }
     await page.waitForTimeout(500);
   }
@@ -92,16 +95,35 @@ async function waitForSubmitConfirmed(page, composer, beforeUserTurnCount, befor
   return null;
 }
 
+export async function fillComposer(page, message, { timeoutMs = 30000, fillTimeoutMs = 2000 } = {}) {
+  const started = Date.now(); let lastError;
+  while (Date.now() - started < timeoutMs) {
+    try {
+      const composer = await waitForComposer(page, {timeoutMs: Math.min(2500, timeoutMs - (Date.now() - started))});
+      const matches = value => value.replace(/\s/g,'') === String(message).replace(/\s/g,'');
+      if (matches(await readComposerText(composer))) return composer;
+      try { await composer.fill(message, {timeout:fillTimeoutMs}); }
+      catch (error) {
+        const live = await waitForComposer(page, {timeoutMs:2500});
+        if (matches(await readComposerText(live))) return live;
+        throw error;
+      }
+      const actual = await readComposerText(composer);
+      if (actual.replace(/\s/g,'') !== String(message).replace(/\s/g,'')) throw new Error('输入框重载后文字未保留');
+      return composer;
+    } catch (error) { lastError=error; await page.waitForTimeout(150); }
+  }
+  throw new Error('填写ChatGPT当前输入框失败，未发送任何新请求：' + (lastError?.message || '页面持续重载'));
+}
+
 export async function sendComposerMessage(page, message, options = {}) {
-  const composer = await waitForComposer(page);
+  const composer = await fillComposer(page, message, options);
   const attempts = Math.max(1, Number(options.attempts || 3));
   const buttonWaitMs = Math.max(100, Number(options.buttonWaitMs || 30000));
   const confirmationTimeoutMs = Math.max(100, Number(options.confirmationTimeoutMs || 8000));
   const allowKeyboardFallback = options.allowKeyboardFallback !== false;
   const tracePrefix = String(options.tracePrefix || 'composer');
   let lastMethod = 'none';
-
-  await composer.fill(message);
 
   for (let attempt = 1; attempt <= attempts; attempt += 1) {
     const beforeUserTurnCount = await countUserTurns(page);
