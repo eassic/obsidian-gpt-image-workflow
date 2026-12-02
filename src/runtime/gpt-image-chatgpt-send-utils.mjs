@@ -1,4 +1,5 @@
-import { readUserTurnCount, readGenerationBusy, readUserMessageKeys } from './message-state-reader.mjs';
+import { readComposerState } from './composer-state.mjs';
+import { readUserTurnCount, readUserMessageKeys } from './message-state-reader.mjs';
 export async function waitForComposer(page, { timeoutMs = 120000 } = {}) {
   const selectors = [
     'form[data-chatgpt-composer] [data-composer-markdown][contenteditable="true"]',
@@ -42,7 +43,7 @@ async function readComposerText(composer) {
 
 async function countUserTurns(page) { return page.evaluate(readUserTurnCount); }
 
-export async function isGenerationBusy(page) { return page.evaluate(readGenerationBusy); }
+export async function isGenerationBusy(page) { return page.evaluate(readComposerState).then(state=>state.status==='generating'); }
 
 async function emitTrace(options, event, data = {}) {
   if (typeof options.onTrace !== 'function') return;

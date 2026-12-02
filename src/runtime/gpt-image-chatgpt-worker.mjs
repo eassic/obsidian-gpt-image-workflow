@@ -1,3 +1,6 @@
+import { collectCompletedReply } from './batch-collector.mjs';
+import { readComposerState } from './composer-state.mjs';
+import { acquireTaskPage } from './task-page.mjs';
 import { waitForAttachment } from './attachment-wait.mjs';
 import { createHash } from 'node:crypto';
 import { runImageBatch } from './batch-runner.mjs';
@@ -1081,8 +1084,10 @@ async function downloadImageFromPage(page, imageSource, outputFilePath) {
     });
   }, imageSource.src);
   const base64 = String(dataUrl).split(',')[1];
+  const png = Buffer.from(base64,'base64');
+  if (png.length < 24 || png.readUInt32BE(16)<512 || png.readUInt32BE(20)<512) throw new Error('生成图分辨率不足，未将低清缩略图保存为成品');
   await fs.mkdir(path.dirname(outputFilePath), { recursive: true });
-  await fs.writeFile(outputFilePath, Buffer.from(base64, 'base64'));
+  await fs.writeFile(outputFilePath, png);
 }
 
 function sanitizeDownloadName(value) {
@@ -1382,6 +1387,7 @@ async function runBrowserTask(payload) {
   });
 
   try {
+    session.page = await acquireTaskPage(session.page, payload.taskId, mode !== 'cleanup');
     if (mode === 'copy' && payload.resumeCopyUrl) {
       if (!/^https:\/\/chatgpt\.com\/c\//.test(payload.resumeCopyUrl)) throw new Error('恢复链接必须是 ChatGPT 对话');
       await gotoWithSingleRetry(session.page, payload.resumeCopyUrl);
@@ -1401,6 +1407,7 @@ async function runBrowserTask(payload) {
         tracePath,
         tracePrefix: 'copy:open-chat',
       });
+      await session.page.evaluate(name=>window.name=name,'gpt-web-batch-images:'+payload.taskId);
       await writeTrace(tracePath, 'copy:open-chat:done', {
         url: session.page.url(),
       });
@@ -1437,6 +1444,7 @@ async function runBrowserTask(payload) {
       await writeTrace(tracePath, 'copy:generation-idle', {});
       await writeTrace(tracePath, 'copy:json-wait-start', {});
       const copyResponse = await waitForLatestAssistantJson(session.page, getRemainingCopyTimeoutMs(), copyWaitOptions);
+      await session.page.evaluate(name=>window.name=name,'gpt-web-batch-images:'+payload.taskId);
       await writeTrace(tracePath, 'copy:json-detected', {
         responseLength: String(copyResponse || '').length,
       });
@@ -1455,6 +1463,7 @@ async function runBrowserTask(payload) {
 
     if (mode === 'cleanup') {
       const deleted = await deleteTaskConversations(session.page, payload.conversationUrls || []);
+      if(await session.page.evaluate(name=>window.name===name,'gpt-web-batch-images:'+payload.taskId).catch(()=>false))await session.page.close();
       emit('result', { deleted, outputFilePaths: [] }); return;
     }
     if (payload.batchMode) {
@@ -1465,7 +1474,7 @@ async function runBrowserTask(payload) {
         requireSingleReply: true,
         open: async value => {
           const existing = value.url || payload.conversationUrl;
-          if (existing) { if (!/^https:\/\/chatgpt\.com\/c\/[a-f0-9-]{36}$/i.test(existing)) throw new Error('无效会话链接'); if (session.page.url() !== existing) await gotoWithSingleRetry(session.page, existing);  await waitForComposer(session.page); }
+          if (existing) { if (!/^https:\/\/chatgpt\.com\/c\/[a-f0-9-]{36}$/i.test(existing)) throw new Error('无效会话链接'); if (session.page.url() !== existing) await gotoWithSingleRetry(session.page, existing);  await waitForComposer(session.page); await session.page.evaluate(name=>window.name=name,'gpt-web-batch-images:'+payload.taskId); }
           else await openNewChat(session.page, baseUrl, {tracePath});
         },
         url: async () => session.page.url(),
@@ -1478,26 +1487,16 @@ async function runBrowserTask(payload) {
           const prompt = buildImageGenerationSubmissionPrompt({prompt:payload.imagePrompt,imageCount:outputFiles.length,attachedReferenceImageCount:(payload.referenceFiles||[]).length,attachedPromptFileCount:0,referenceRoleMode:payload.referenceRoleMode});
           await sendComposerMessage(session.page, prompt, {tracePrefix:'batch',onTrace:(event,data)=>writeTrace(tracePath,event,data)});
         },
-        collect: async remaining => {
-          const started = Date.now(); let signature = ''; let stableSince = Date.now(); let latest = []; let lastProgress = 0;
-          while (Date.now() - started < Math.max(420000, remaining * 120000)) {
-            await ensureNoVisibleWorkflowErrors(session.page);
-            latest = await getGeneratedImageSources(session.page);
-            const current = latest.map(i=>i.src).join('|');
-            if (signature !== current) { signature = current; stableSince = Date.now(); }
-            const busy = await isGenerationBusy(session.page) || await session.page.evaluate(() => {
-              const id=location.pathname.split('/')[2];
-              return Array.from(document.querySelectorAll('[data-talvt-turn-state="in_progress"], [data-talvt-turn-state="streaming"]')).some(e=>e.closest('[data-chatgpt-conversation-selection-target]')?.getAttribute('data-chatgpt-conversation-selection-target')===id);
-            });
-            const fresh = latest.filter(i=>!state.seen?.includes(i.src));
-            if (Date.now()-lastProgress >= 15000) { lastProgress=Date.now(); emit('progress',{text:'正在等待本次回复，已检测 '+(state.downloaded.length+fresh.length)+'/'+outputFiles.length+' 张'+(busy?'（仍在生成）':''),conversationUrl:state.url}); await writeTrace(tracePath,'batch:generation-heartbeat',{detected:state.downloaded.length+fresh.length,expected:outputFiles.length,busy,waitedMs:Date.now()-started}); }
-            if (fresh.length >= remaining && !busy) return fresh;
-            if (fresh.length && !busy && Date.now()-stableSince >= 30000) return fresh;
-            if (!fresh.length && state.downloaded.length && !busy && Date.now()-stableSince >= 10000) return [];
-            await session.page.waitForTimeout(2500);
+        collect: async remaining => collectCompletedReply({
+          timeoutMs:Math.max(420000,remaining*120000),seen:state.seen || [],
+          readState:async()=>{await ensureNoVisibleWorkflowErrors(session.page);return session.page.evaluate(readComposerState);},
+          readImages:()=>getGeneratedImageSources(session.page),wait:ms=>session.page.waitForTimeout(ms),
+          onProgress:async(response,fresh,waitedMs)=>{
+            const detected=state.downloaded.length+fresh.length;
+            emit('progress',{text:'正在等待本次回复，已检测 '+detected+'/'+outputFiles.length+' 张'+(response.status==='generating'?'（仍在生成）':''),conversationUrl:state.url});
+            await writeTrace(tracePath,'batch:generation-heartbeat',{detected,expected:outputFiles.length,status:response.status,responseComplete:response.responseComplete,waitedMs});
           }
-          return latest.filter(i=>!state.seen?.includes(i.src));
-        },
+        }),
         download: async (image, target) => { await downloadImageFromPage(session.page,image,target); return createHash('sha256').update(await fs.readFile(target)).digest('hex'); },
         continue: async (done,total) => {
           emit('progress',{text:'同一会话已保存 '+done+'/'+total+' 张，正在补齐剩余图片'});
