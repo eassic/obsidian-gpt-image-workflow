@@ -1,3 +1,4 @@
+import { readComposerAttachments } from './attachment-reader.mjs';
 import { readAssistantTextsFromDocument } from './response-reader.mjs';
 import fs from 'node:fs/promises';
 import http from 'node:http';
@@ -693,6 +694,10 @@ async function openNewChat(page, baseUrl = 'https://chatgpt.com', options = {}) 
   await page.waitForTimeout(1500);
   await closeBlockingUpsells(page);
   await waitForComposer(page);
+  // Reload the fresh chat to discard unsent attachments left by interrupted runs.
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  await waitForComposer(page);
+  if (await countVisibleAttachmentPreviews(page) > 0) throw new Error('新对话仍有残留附件，已停止上传，请清空后重试');
 }
 
 async function readLatestAssistantMessage(page) {
@@ -884,53 +889,16 @@ async function resolveUploadFileInput(page, options = {}) {
 }
 
 async function countVisibleImageAttachmentPreviews(page) {
-  return page.evaluate(() => {
-    const isVisible = (element) => {
-      const rect = element.getBoundingClientRect();
-      return rect.width >= 24 && rect.height >= 20 && rect.top > window.innerHeight * 0.15;
-    };
-    const imagePreviews = Array.from(document.querySelectorAll('img')).filter((element) => {
-      const rect = element.getBoundingClientRect();
-      const src = element.currentSrc || element.src || '';
-      const isAttachmentSource = src.includes('/backend-api/estuary/content') || src.startsWith('blob:') || src.startsWith('data:image/');
-      if (!isAttachmentSource || rect.width < 40 || rect.height < 40) return false;
-      if (rect.width > 500 || rect.height > 500) return false;
-      return rect.top > window.innerHeight * 0.15;
-    });
-    const fileCards = Array.from(document.querySelectorAll(
-      '[data-testid*="attachment"], [data-testid*="file"], [aria-label*="附件"], [aria-label*="file"], form[data-type="unified-composer"] button, form[data-type="unified-composer"] div',
-    )).filter((element) => {
-      if (!isVisible(element)) return false;
-      const text = (element.innerText || element.textContent || '').trim();
-      return /\.(png|jpe?g|webp|gif)(\s|$)/i.test(text) || /已上传|上传中|附件/i.test(text);
-    });
-    return Math.max(imagePreviews.length, fileCards.length);
-  }).catch(() => 0);
+  const state = await page.evaluate(readComposerAttachments);
+  return Math.max(state.images, state.names.filter(name => /\.(png|jpe?g|webp|gif)$/i.test(name)).length);
 }
 
 async function countVisibleAttachmentPreviews(page) {
-  return page.evaluate(() => {
-    const imagePreviews = Array.from(document.querySelectorAll('img')).filter((element) => {
-      const rect = element.getBoundingClientRect();
-      const src = element.currentSrc || element.src || '';
-      if (!src.includes('/backend-api/estuary/content')) return false;
-      if (rect.width < 40 || rect.height < 40) return false;
-      if (rect.width > 360 || rect.height > 360) return false;
-      return rect.top > window.innerHeight * 0.2;
-    }).length;
-    const fileCards = Array.from(document.querySelectorAll('[data-testid*="attachment"], [data-testid*="file"], a[href*="/backend-api/"], div'))
-      .filter((element) => {
-        const text = (element.innerText || '').trim();
-        const rect = element.getBoundingClientRect();
-        if (rect.width < 40 || rect.height < 20) return false;
-        if (rect.top < window.innerHeight * 0.2) return false;
-        return /gpt-web-gpt-image-upload|gpt-web-gpt-image-prompt|文档|文件|\.txt|\.png|\.jpe?g|\.webp/i.test(text);
-      }).length;
-    return imagePreviews + fileCards;
-  }).catch(() => 0);
+  const state = await page.evaluate(readComposerAttachments);
+  return state.images + state.names.filter(name => !/\.(png|jpe?g|webp|gif)$/i.test(name)).length;
 }
 
-async function waitForAttachmentAccepted(page, beforeAttachmentCount, expectedCount, timeoutMs, inputKind) {
+async function waitForAttachmentAccepted(page, beforeAttachmentCount, expectedCount, timeoutMs, inputKind, expectedFilename) {
   const startedAt = Date.now();
   const requiredCount = inputKind === 'image' ? expectedCount : Math.min(expectedCount, 1);
   while (Date.now() - startedAt < timeoutMs) {
@@ -938,7 +906,9 @@ async function waitForAttachmentAccepted(page, beforeAttachmentCount, expectedCo
     const currentAttachmentCount = inputKind === 'image'
       ? await countVisibleImageAttachmentPreviews(page)
       : await countVisibleAttachmentPreviews(page);
-    if (currentAttachmentCount >= beforeAttachmentCount + requiredCount) {
+    const state = await page.evaluate(readComposerAttachments);
+    const namedFileAccepted = inputKind === 'file' && expectedFilename && state.names.includes(expectedFilename);
+    if (!state.busy && (namedFileAccepted || currentAttachmentCount >= beforeAttachmentCount + requiredCount)) {
       await page.waitForTimeout(1500);
       return;
     }
@@ -1007,9 +977,8 @@ async function attachInputFiles(page, inputFiles, options = {}) {
     const candidate = candidates[index];
     const sourcePath = String(candidate.value || '');
     originalFilePaths.push(sourcePath);
-    let success = false;
-
-    for (let attempt = 1; attempt <= 2; attempt += 1) {
+    const attempt = 1; // Never repeat an upload whose outcome may already be successful.
+    {
       const uploadPath = await createUploadCopy(sourcePath);
       await writeTrace(tracePath, 'attachment-upload:start', {
         inputKind,
@@ -1026,7 +995,7 @@ async function attachInputFiles(page, inputFiles, options = {}) {
           fileInput = await resolveUploadFileInput(page, { inputKind });
         }
         await fileInput.setInputFiles([uploadPath], { timeout: 120000 });
-        await waitForAttachmentAccepted(page, attachmentCount, 1, 180000, inputKind);
+        await waitForAttachmentAccepted(page, attachmentCount, 1, 180000, inputKind, path.basename(uploadPath));
         attachmentCount += inputKind === 'image' ? 1 : 1;
         const uploadErrors = await readVisibleUploadErrors(page);
         await writeTrace(tracePath, 'attachment-upload:success', {
@@ -1038,8 +1007,6 @@ async function attachInputFiles(page, inputFiles, options = {}) {
           attachmentCount,
           uploadErrors,
         });
-        success = true;
-        break;
       } catch (error) {
         const uploadErrors = await readVisibleUploadErrors(page);
         await writeTrace(tracePath, 'attachment-upload:failure', {
@@ -1052,19 +1019,13 @@ async function attachInputFiles(page, inputFiles, options = {}) {
           uploadErrors,
           error: formatError(error),
         });
-        if (attempt >= 2) {
           throw new Error([
             `上传文件失败：${path.basename(sourcePath)}`,
             formatError(error),
           ].join('\n'));
-        }
-        await page.waitForTimeout(2000);
       }
     }
 
-    if (!success) {
-      throw new Error(`上传文件失败：${path.basename(sourcePath)}`);
-    }
   }
 
   await page.keyboard.press('Escape').catch(() => undefined);
@@ -1381,23 +1342,15 @@ async function generateImageAndDownload(page, prompt, outputFilePaths, options =
   const imageCount = Math.max(1, outputFilePaths.length);
   const referenceRoleMode = ['template-and-style-source', 'template-and-content-source'].includes(options.referenceRoleMode) ? options.referenceRoleMode : 'per-image';
   const hasReferenceImages = Array.isArray(options.referenceImages) && options.referenceImages.length > 0;
-  const promptFilePath = hasReferenceImages ? await materializePromptFile(prompt) : '';
+  const promptFilePath = hasReferenceImages && options.referenceImages.length < 10 ? await materializePromptFile(prompt) : '';
   const tracePath = typeof options.tracePath === 'string' ? options.tracePath : '';
-  if (promptFilePath) {
-    await writeTrace(tracePath, 'image:prompt-file-materialized', {
-      promptFilePath,
-      promptLength: String(prompt || '').length,
-    });
-  }
   const attachedReferenceImages = await attachInputFiles(page, (options.referenceImages || []).map((value) => ({
     type: 'local_path',
     value,
   })), { inputKind: 'image', tracePath });
   const attachedPromptFiles = promptFilePath
-    ? await attachInputFiles(page, [
-      { type: 'local_path', value: promptFilePath },
-    ], { inputKind: 'file', tracePath })
-    : [];
+    ? await attachInputFiles(page, [{ type: 'local_path', value: promptFilePath }], { inputKind: 'file', tracePath })
+    : []; // At 10 reference images, keep the prompt inline to avoid an eleventh attachment.
   const attachedFiles = [...attachedReferenceImages, ...attachedPromptFiles];
   const beforeImageSources = await getGeneratedImageSources(page);
   const imagePrompt = buildImageGenerationSubmissionPrompt({

@@ -115,3 +115,17 @@ test('image prompt enforces both safe margins after custom template and filename
   assert.ok(prompt.indexOf('强制版式限制') > prompt.indexOf('贴边排版'));
   assert.equal(flow.imageFileStem(new Date('2026-12-01T10:12:34Z')), '20261201-181234');
 });
+
+test('folder reference reservation persists exact 5-file batches and preview consumes nothing', async () => {
+  const folder = await fs.mkdtemp(path.join(os.tmpdir(), 'reference-round-robin-'));
+  for (let i=1;i<=12;i++) await fs.writeFile(path.join(folder,String(i).padStart(2,'0')+'.png'), 'fixture');
+  await fs.writeFile(path.join(folder,'ignore.txt'),'not an image');
+  const plugin = new Plugin(); plugin.state = {};
+  const options = flow.normalizeOptions({generationMode:'reference-guided',referenceInputMode:'folder',referenceFolder:folder,count:5});
+  assert.equal((await plugin.references(options)).length,5);assert.equal(plugin.state.referenceProgress,undefined);
+  const first = await plugin.references(options,true);assert.equal(first.length,5);
+  plugin.state = JSON.parse(JSON.stringify(plugin.state));
+  const second = await plugin.references(options,true);assert.match(second[0], /06.png$/);assert.equal(new Set([...first,...second]).size,10);
+  assert.deepEqual(plugin.state.lastReferenceSelection.indices,[6,7,8,9,10]);
+  await fs.rm(folder,{recursive:true});
+});

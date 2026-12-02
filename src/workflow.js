@@ -12,7 +12,8 @@ function normalizeOptions(raw = {}) {
   const value = { ...defaults, ...raw };
   value.count = Math.max(1, Math.min(10, Math.floor(Number(value.count) || 1)));
   value.notePaths = [...new Set((Array.isArray(value.notePaths) ? value.notePaths : []).map(String))];
-  value.referencePaths = (Array.isArray(value.referencePaths) ? value.referencePaths : []).map(String).slice(0, 10);
+  value.referencePaths = (Array.isArray(value.referencePaths) ? value.referencePaths : []).map(String);
+  value.referencePaths = [...new Set(value.referencePaths)];
   const folder = String(value.outputFolder || defaults.outputFolder).replace(/\\/g, '/');
   if (/^[A-Za-z]:[^/]/.test(folder) || /^[A-Za-z]:$/.test(folder)) throw new Error('请填写完整目录路径，例如 D:\\图片');
   value.outputFolder = folder;

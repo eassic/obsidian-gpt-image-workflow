@@ -4,6 +4,7 @@ const path = require('node:path');
 const { spawn } = require('node:child_process');
 const { randomUUID, createHash } = require('node:crypto');
 const { defaults, normalizeOptions, buildCopyPrompt, parseCopyItems, buildImagePrompt, stripPngMetadata, scheduleDue, resolveOutputFolder, taskFolderName, imageFileStem } = require('./workflow');
+const { selectReferences } = require('./reference-selection');
 const VIEW = 'gpt-web-batch-images';
 const { fields: databaseFields, databasePath, readFields, renderNote, renderDatabase, applyLiveFields } = require('./database');
 
@@ -167,18 +168,24 @@ module.exports = class GptWebBatchImages extends Plugin {
     if (result.length > 100000) throw new Error('所选笔记超过 10 万字符，请减少范围；不会静默截断');
     return result;
   }
-  async references(options) {
+  async references(options, reserve = false) {
     if (options.generationMode === 'text-to-image') return [];
     let files = options.referencePaths;
     if (options.referenceInputMode === 'folder') {
       if (!options.referenceFolder) throw new Error('请选择参考图文件夹');
       files = (await fs.readdir(options.referenceFolder, { withFileTypes: true }))
         .filter(entry => entry.isFile() && /\.(png|jpe?g|webp)$/i.test(entry.name))
-        .map(entry => path.join(options.referenceFolder, entry.name)).sort().slice(0, 10);
+        .map(entry => path.join(options.referenceFolder, entry.name)).sort();
     }
     if (!files.length) throw new Error('当前模式需要参考图，请上传图片或选择文件夹');
     for (const file of files) await fs.access(file);
-    return files;
+    const selection = selectReferences(files, options, this.state.referenceProgress || {});
+    if (reserve) {
+      this.state.referenceProgress ||= {};
+      this.state.referenceProgress[selection.key] = { next: selection.next };
+      this.state.lastReferenceSelection = { ...selection, at: new Date().toISOString() };
+    }
+    return selection.files;
   }
   async preview() {
     const options = await this.liveOptions(this.state.options);
@@ -188,13 +195,13 @@ module.exports = class GptWebBatchImages extends Plugin {
     const options = await this.liveOptions(raw);
     if (!options.prompt.trim() && !options.notePaths.length) throw new Error('请填写任务要求或选择笔记');
     await this.checkRuntime();
-    const context = await this.context(options), references = await this.references(options);
+    const context = await this.context(options), references = await this.references(options, true);
     if (options.countMode === 'source-minus-template') {
       if (references.length < 2) throw new Error('本模板需要首张模板图和至少一张图文来源图');
       options.count = references.length - 1;
     }
     this.state.queue.push({ id: randomUUID(), title: options.title || `图文-${new Date().toLocaleString()}`,
-      status: 'queued', source, options, context, references, createdAt: new Date().toISOString() });
+      status: 'queued', source, options, context, references, referenceSelection: options.generationMode === 'text-to-image' ? null : this.state.lastReferenceSelection, createdAt: new Date().toISOString() });
     this.paused = false;
     await this.persist(); this.refresh(); void this.drain();
   }
@@ -255,6 +262,7 @@ module.exports = class GptWebBatchImages extends Plugin {
       const relative = path.relative(this.root(), absolute);
       const inVault = relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
       await fs.mkdir(absolute, { recursive: true }); job.outputPath = absolute; job.taskStorageVersion = 2;
+      await fs.writeFile(path.join(absolute, 'reference-selection.json'), JSON.stringify({ references: job.references, selection: job.referenceSelection }, null, 2), 'utf8');
       const copyPrompt = buildCopyPrompt(job.options, job.context);
       await fs.writeFile(path.join(absolute, 'copy-prompt.txt'), copyPrompt, 'utf8');
       job.phase = job.resumeCopyUrl ? '读取已完成的文案回复' : '生成文案与图片提示词'; this.refresh();
@@ -412,12 +420,13 @@ class ImageView extends ItemView {
     const uploads = el.createEl('input', { type: 'file' }); uploads.accept = 'image/png,image/jpeg,image/webp'; uploads.multiple = true;
     uploads.onchange = async () => {
       const { webUtils } = require('electron'); const files = Array.from(uploads.files || []);
-      if (files.length > 10) { new Notice('最多选择 10 张参考图'); return; }
       options.referencePaths = files.map(file => webUtils?.getPathForFile(file) || file.path);
       await plugin.persist(); this.render();
     };
     el.createEl('small', { text: options.referencePaths.join('；') || '未上传参考图' });
-    field('参考图文件夹（绝对路径，按文件名排序取前 10 张）', 'referenceFolder');
+    field('参考图文件夹（按文件名排序，按生成数量循环轮换）', 'referenceFolder');
+    const lastSelection = state.lastReferenceSelection;
+    if (lastSelection) el.createEl('small', { text: '上次参考图：第 ' + lastSelection.indices.join('、') + ' 张（共 ' + lastSelection.total + ' 张）；下次从第 ' + (lastSelection.next + 1 + Number(lastSelection.pinned)) + ' 张开始。入队即记录，失败不自动重发；用完循环。' });
     this.action(el, '清空参考图/文件夹', async () => { options.referencePaths = []; options.referenceFolder = ''; await plugin.persist(); this.render(); });
     field('模型偏好', 'model', [['gpt-image-2', 'gpt-image-2'], ['auto', 'ChatGPT 自动']]);
     field('图片比例', 'aspectRatio', ['3:4', '4:3', '9:16', '16:9', '1:1', '2.35:1', 'auto'].map(v => [v, v]));
@@ -467,6 +476,7 @@ class ImageView extends ItemView {
     state.queue.slice(-30).reverse().forEach(job => {
       const row = el.createDiv({ cls: 'gpt-web-job' }); row.createEl('div', { text: `${job.title} · ${job.status} · ${job.phase || ''}` });
       if (job.error) row.createEl('div', { text: job.error });
+      if (job.references?.length) row.createEl('small', { text: '本次上传 ' + job.references.length + ' 张参考图：' + job.references.map(file => path.basename(file)).join('；') });
       if (job.outputPath) this.action(row, '打开任务目录', () => require('electron').shell.openPath(resolveOutputFolder(plugin.root(), job.outputPath)));
       if (job.status === 'queued') this.action(row, '取消排队', async () => { job.status = 'cancelled'; await plugin.persist(); this.render(); });
       this.action(row, job.status === 'running' ? '停止并删除' : '删除记录', () => plugin.deleteQueueItem(job.id));
