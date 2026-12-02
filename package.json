@@ -1,6 +1,6 @@
 {
   "name": "obsidian-image-workflow",
-  "version": "0.3.3",
+  "version": "0.3.4",
   "private": true,
   "description": "GPT网页批量生图：Obsidian 中的 ChatGPT 网页图片工作流",
   "engines": {

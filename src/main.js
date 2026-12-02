@@ -232,7 +232,7 @@ module.exports = class GptWebBatchImages extends Plugin {
             debugPort: 9333, profileDir: this.profile(), enforceDedicatedHiddenBrowser: false },
           tracePath: path.join(taskFolder, `${mode}-trace.jsonl`), outputFiles: [], ...extra,
         } });
-        if (message.type === 'progress') { job.phase = message.text || message.phase; this.refresh(); }
+        if (message.type === 'progress') { job.phase = (mode === 'image' ? '第 ' + ((job.imageStageIndex || 0) + 1) + '/' + job.options.count + ' 张 · ' : '') + (message.text || message.phase); this.refresh(); }
         if (message.type === 'error') finish(new Error(message.error));
         if (message.type === 'result') finish(null, message);
       });
@@ -266,32 +266,44 @@ module.exports = class GptWebBatchImages extends Plugin {
       const copyPrompt = buildCopyPrompt(job.options, job.context);
       await fs.writeFile(path.join(absolute, 'copy-prompt.txt'), copyPrompt, 'utf8');
       job.phase = job.resumeCopyUrl ? '读取已完成的文案回复' : '生成文案与图片提示词'; this.refresh();
-      const copy = await this.runWorker(job, 'copy', { copyPrompt, resumeCopyUrl: job.resumeCopyUrl }, absolute);
+      const copy = (job.copyComplete || job.resumeImageUrl)
+        ? { copyResponse: await fs.readFile(path.join(absolute, 'copy-response.txt'), 'utf8') }
+        : await this.runWorker(job, 'copy', { copyPrompt, resumeCopyUrl: job.resumeCopyUrl }, absolute);
       if (job.removed) throw new Error('任务已从队列移除');
       await fs.writeFile(path.join(absolute, 'copy-response.txt'), copy.copyResponse, 'utf8');
+      job.copyComplete = true; await this.persist();
       const items = parseCopyItems(copy.copyResponse, job.options.count, job.options);
       const imagePrompt = buildImagePrompt(job.options, items, job.references.length);
       await fs.writeFile(path.join(absolute, 'image-prompt.txt'), imagePrompt, 'utf8');
       job.phase = '文案已读取，正在提交图片生成'; await this.persist(); this.refresh();
       const outputs = items.map((_, index) => path.join(absolute, `image-${index + 1}.png`));
-      const result = await this.runWorker(job, 'image', { imagePrompt, outputFiles: outputs }, absolute);
-      if (job.removed) throw new Error('任务已从队列移除');
-      if (result.outputFilePaths?.length !== items.length) throw new Error(`下载数量不符：需要 ${items.length}，实际 ${result.outputFilePaths?.length || 0}`);
-      for (const output of outputs) {
+      job.imagePaths ||= [];
+      for (let index = 0; index < items.length; index++) {
         if (job.removed) throw new Error('任务已从队列移除');
-        const bytes = await fs.readFile(output);
-        if (bytes.length < 20) throw new Error(`图片为空：${output}`);
-        if (job.options.stripMetadata) await fs.writeFile(output, stripPngMetadata(bytes));
-      }
-      job.imagePaths = [];
-      for (let index = 0; index < outputs.length; index++) {
+        if (job.imagePaths[index]) { await fs.access(job.imagePaths[index]); continue; }
+        const references = !job.references.length ? [] : job.options.countMode === 'source-minus-template'
+          ? [job.references[0], job.references[index + 1]]
+          : job.options.referenceRoleMode === 'template-and-style-source'
+            ? [...new Set([job.references[0], job.references[(index + 1) % job.references.length]])]
+            : [job.references[index % job.references.length]];
+        const singlePrompt = buildImagePrompt(job.options, [items[index]], references.length);
+        await fs.writeFile(path.join(absolute, 'image-prompt-' + (index + 1) + '.txt'), singlePrompt, 'utf8');
+        job.imageStageIndex = index;
+        job.phase = '正在生成第 ' + (index + 1) + '/' + items.length + ' 张'; await this.persist(); this.refresh();
+        const result = await this.runWorker(job, 'image', { imagePrompt: singlePrompt, outputFiles: [outputs[index]], referenceFiles: references, resumeImageUrl: index === 0 ? job.resumeImageUrl : undefined }, absolute);
+        if (job.removed) throw new Error('任务已从队列移除');
+        if (result.outputFilePaths?.length !== 1) throw new Error('第 ' + (index + 1) + ' 张下载数量不符');
+        const bytes = await fs.readFile(outputs[index]);
+        if (bytes.length < 20) throw new Error('下载图片为空');
+        if (job.options.stripMetadata) await fs.writeFile(outputs[index], stripPngMetadata(bytes));
         const stem = imageFileStem();
         for (let suffix = 1; ; suffix++) {
           const destination = path.join(imageFolder, stem + (suffix === 1 ? '' : '-' + suffix) + '.png');
-          try { await fs.copyFile(outputs[index], destination, require('node:fs').constants.COPYFILE_EXCL); job.imagePaths.push(destination); break; }
+          try { await fs.copyFile(outputs[index], destination, require('node:fs').constants.COPYFILE_EXCL); job.imagePaths[index] = destination; break; }
           catch (error) { if (error.code !== 'EEXIST') throw error; }
         }
         await fs.unlink(outputs[index]);
+        await this.persist(); this.refresh();
       }
       const report = [`# ${job.title}`, `项目 ID：${job.options.projectId || '未指定'}`, `来源笔记：${job.options.notePaths.map(p => `[[${p}]]`).join('、') || '无'}`,
         ...items.map((item, index) => `## ${item.title || `图片 ${index + 1}`}\n\n${item.exactText}\n\n${item.imagePrompt}\n\n![图片 ${index + 1}](${require('node:url').pathToFileURL(job.imagePaths[index]).href})`),

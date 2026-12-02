@@ -1,3 +1,4 @@
+import { readGeneratedImagesFromDocument } from './generated-image-reader.mjs';
 import { resolveUploadInput } from './upload-input.mjs';
 import { readComposerAttachments } from './attachment-reader.mjs';
 import { readAssistantTextsFromDocument } from './response-reader.mjs';
@@ -1039,50 +1040,7 @@ function uniqueImageSources(images) {
 }
 
 async function getGeneratedImageSources(page) {
-  const images = await page.evaluate(() => Array.from(document.images)
-    .map((image, index) => {
-      const rect = image.getBoundingClientRect();
-      const src = image.currentSrc || image.src || '';
-      const alt = image.alt || '';
-      const containerText = [
-        alt,
-        image.parentElement?.getAttribute('aria-label') || '',
-        image.closest('button')?.getAttribute('aria-label') || '',
-        image.closest('[data-message-author-role="user"]')?.textContent || '',
-      ].join('\n');
-      return {
-        src,
-        alt,
-        width: image.naturalWidth,
-        height: image.naturalHeight,
-        rectWidth: Math.round(rect.width),
-        rectHeight: Math.round(rect.height),
-        index,
-        containerText,
-        inComposer: Boolean(image.closest('form, [contenteditable="true"], [data-testid*="composer"]')),
-        inUserMessage: Boolean(image.closest('[data-message-author-role="user"]')),
-      };
-    })
-    .filter((image) => {
-      if (!image.src) return false;
-      if (image.inComposer || image.inUserMessage) return false;
-      if (image.width < 512 || image.height < 512) return false;
-      if (image.rectWidth < 32 || image.rectHeight < 32) return false;
-      if (/gpt-web-gpt-image-upload|gpt-web-gpt-image-prompt/i.test(`${image.src}\n${image.containerText}`)) return false;
-      if (/个人资料图片|avatar/i.test(image.alt)) return false;
-      return true;
-    })
-    .map((image) => ({
-      src: image.src,
-      alt: image.alt,
-      width: image.width,
-      height: image.height,
-      rectWidth: image.rectWidth,
-      rectHeight: image.rectHeight,
-      index: image.index,
-    }))).catch(() => []);
-
-  return uniqueImageSources(images);
+  return uniqueImageSources(await page.evaluate(readGeneratedImagesFromDocument));
 }
 
 async function waitForNewGeneratedImages(page, beforeImageSources, expectedCount, timeoutMs, options = {}) {
@@ -1126,7 +1084,14 @@ async function downloadImageFromPage(page, imageSource, outputFilePath) {
   const dataUrl = await page.evaluate(async (src) => {
     const response = await fetch(src);
     if (!response.ok) throw new Error(`图片下载失败: ${response.status}`);
-    const blob = await response.blob();
+    let blob = await response.blob();
+    if (blob.type !== 'image/png') {
+      const bitmap = await createImageBitmap(blob);
+      const canvas = document.createElement('canvas'); canvas.width = bitmap.width; canvas.height = bitmap.height;
+      canvas.getContext('2d').drawImage(bitmap, 0, 0); bitmap.close();
+      blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/png'));
+      if (!blob) throw new Error('图片转PNG失败');
+    }
     return await new Promise((resolve, reject) => {
       const reader = new FileReader();
       reader.onerror = () => reject(reader.error);
@@ -1506,6 +1471,14 @@ async function runBrowserTask(payload) {
       return;
     }
 
+    if (payload.resumeImageUrl) {
+      if (!/^https:\/\/chatgpt\.com\/c\//.test(payload.resumeImageUrl)) throw new Error('恢复链接必须是ChatGPT对话');
+      await session.page.goto(payload.resumeImageUrl, { waitUntil: 'domcontentloaded' });
+      const images = await waitForNewGeneratedImages(session.page, [], outputFiles.length, Math.max(420000, outputFiles.length * 120000), { tracePath });
+      for (let index = 0; index < images.length; index++) await downloadImageFromPage(session.page, images[index], outputFiles[index]);
+      emit('result', { outputFilePaths: outputFiles, downloadMethod: 'existing-conversation', tracePath });
+      return;
+    }
     emit('progress', { phase: 'image', text: '[worker] 正在生成并下载图片', tracePath });
     await writeTrace(tracePath, 'image:open-chat:start', {
       baseUrl,

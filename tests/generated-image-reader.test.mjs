@@ -1,0 +1,6 @@
+import {test} from 'node:test';import assert from 'node:assert/strict';import vm from 'node:vm';import {JSDOM} from 'jsdom';import {readGeneratedImagesFromDocument} from '../src/runtime/generated-image-reader.mjs';
+test('new user attachment blobs are excluded while generated galleries in the same thread remain eligible',()=>{
+ const {window}=new JSDOM('<div data-thread-user-message-navigation-content><div data-chatgpt-search-unit-key="id:0:user"><img src="blob:reference" alt="User attachment"></div><div data-response-body><div data-testid="generated-image-gallery"><img src="blob:generated" alt="Generated image 1"></div></div></div><img src="blob:unknown">');
+ for(const i of window.document.images){Object.defineProperties(i,{naturalWidth:{value:1024},naturalHeight:{value:1536}});i.getBoundingClientRect=()=>({width:200,height:300});}
+ const result=vm.runInNewContext('('+readGeneratedImagesFromDocument.toString()+')()',{document:window.document});assert.equal(result.length,1);assert.equal(result[0].src,'blob:generated');
+});

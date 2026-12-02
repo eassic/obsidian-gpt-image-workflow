@@ -62,7 +62,7 @@ test('two-stage task writes prompts and result, malformed response stops before 
   const report = await fs.readFile(path.join(job.outputPath, '结果.md'), 'utf8');
   assert.match(report, /file:/); assert.match(report, /正文/);
   const externalRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'gpt-web-external-output-'));
-  const external = { ...job, id: 'outside-vault', outputPath: undefined, status: 'queued', options: flow.normalizeOptions({ stripMetadata: false, outputFolder: externalRoot }) };
+  const external = { ...job, id: 'outside-vault', outputPath: undefined, copyComplete:false, imagePaths:[], status: 'queued', options: flow.normalizeOptions({ stripMetadata: false, outputFolder: externalRoot }) };
   plugin.state.queue = [external];
   await plugin.drain();
   assert.equal(external.status, 'succeeded');
@@ -79,7 +79,7 @@ test('two-stage task writes prompts and result, malformed response stops before 
   assert.equal(plugin.state.queue.length, 0);
   await fs.access(external.imagePaths[0]);
   await assert.rejects(fs.access(path.join(external.outputPath, 'image-1.png')));
-  const failed = { ...job, id: 'failure', status: 'queued' };
+  const failed = { ...job, id: 'failure', copyComplete:false, status: 'queued' };
   const next = { ...job, id: 'waiting', status: 'queued' };
   plugin.state.queue = [failed, next];
   plugin.runWorker = async (job, mode) => { assert.equal(mode, 'copy'); return { copyResponse: '{}' }; };
@@ -128,4 +128,11 @@ test('folder reference reservation persists exact 5-file batches and preview con
   const second = await plugin.references(options,true);assert.match(second[0], /06.png$/);assert.equal(new Set([...first,...second]).size,10);
   assert.deepEqual(plugin.state.lastReferenceSelection.indices,[6,7,8,9,10]);
   await fs.rm(folder,{recursive:true});
+});
+
+test('five outputs require five separate image submissions and resume without regenerating completed files', async()=>{
+ const root=await fs.mkdtemp(path.join(os.tmpdir(),'sequential-images-'));const plugin=new Plugin();plugin.root=()=>root;plugin.persist=async()=>{};plugin.refresh=()=>{};plugin.app={vault:{create:async(f,text)=>fs.writeFile(path.join(root,f),text)}};
+ const job={id:'sequential',title:'batch',options:flow.normalizeOptions({count:5,stripMetadata:false}),references:['a','b','c','d','e'],context:'source',status:'queued'};plugin.state={queue:[job]};let copies=0;const attempts=[];let fail=true;
+ plugin.runWorker=async(j,mode,payload)=>{if(mode==='copy'){copies++;return {copyResponse:JSON.stringify({文案列表:Array.from({length:5},(_,i)=>({正文文案:'正文'+i,图片提示词:'视觉'+i}))})};}const i=j.imageStageIndex;attempts.push(i);assert.equal(payload.outputFiles.length,1);assert.deepEqual(payload.referenceFiles,[job.references[i]]);if(i===2&&fail){fail=false;throw Error('interrupted');}await fs.writeFile(payload.outputFiles[0],Buffer.alloc(30,i));return{outputFilePaths:payload.outputFiles};};
+ await plugin.drain();assert.equal(job.status,'failed');assert.equal(job.imagePaths.length,2);const firstPaths=[...job.imagePaths];job.status='queued';plugin.paused=false;await plugin.drain();assert.equal(job.status,'succeeded');assert.equal(copies,1);assert.deepEqual(attempts,[0,1,2,2,3,4]);assert.deepEqual(job.imagePaths.slice(0,2),firstPaths);assert.equal(new Set(job.imagePaths).size,5);for(const f of job.imagePaths)await fs.access(f);
 });
