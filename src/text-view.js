@@ -31,8 +31,8 @@ class TextView extends ItemView {
     };
     return b;
   }
-  render() {
-    const p = this.plugin, el = this.contentEl;
+  render(container = this.contentEl) {
+    const p = this.plugin, el = container;
     el.empty();
     el.addClass("gpt-web-images");
     const options = p.state.textOptions || textDefaults;

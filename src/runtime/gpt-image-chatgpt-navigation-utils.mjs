@@ -40,7 +40,7 @@ export async function gotoWithSingleRetry(page, url, options = {}) {
           await emitTrace(options, tracePrefix+':goto-ready-after-timeout', {url}); return;
         }
       }
-      if (attempt >= 2) break;
+      if (attempt >= 2 || /Target .*closed|page.*closed|browser.*closed|disconnected/i.test(error.message)) break;
       await emitTrace(options, `${tracePrefix}:goto-retry`, {
         attempt,
         nextAttempt: attempt + 1,

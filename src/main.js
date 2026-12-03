@@ -26,11 +26,11 @@ module.exports = class GptWebBatchImages extends Plugin {
     await this.persist();
     this.registerView(VIEW, leaf => new ImageView(leaf, this));
     this.registerView(TEXT_VIEW, leaf => new TextView(leaf, this));
-    this.addRibbonIcon('text', 'GPT网页—批量文案生成', () => this.openText());
+
     this.addCommand({id:'open-text',name:'打开 GPT网页—批量文案生成',callback:()=>this.openText()});
     this.addCommand({id:'open-text-database',name:'打开批量文案数据库',callback:()=>this.openTextDatabase()});
-    this.addRibbonIcon('image-plus', 'GPT网页批量生图', () => this.open());
-    this.addCommand({ id: 'open', name: '打开批量生图面板', callback: () => this.open() });
+    this.addRibbonIcon('image-plus', 'GPT网页批量生成', () => this.open());
+    this.addCommand({ id: 'open', name: '打开批量生成面板', callback: () => this.open() });
     this.addCommand({ id: 'open-database', name: '打开 GPT生图数据库表格', callback: () => this.openDatabase() });
     this.addCommand({ id: 'use-note', name: '用当前笔记制作图文', callback: async () => {
       const file = this.app.workspace.getActiveFile();
@@ -57,13 +57,16 @@ module.exports = class GptWebBatchImages extends Plugin {
   onunload() { this.stopped = true; this.child?.kill(); }
   async persist() { await this.saveData(this.state); }
   refresh() { for(const type of [VIEW,TEXT_VIEW])this.app.workspace.getLeavesOfType(type).forEach(leaf => { if (typeof leaf.view.render === 'function') leaf.view.render(); }); }
-  async open() {
+  async open(mode = 'image') {
+    this.state.panelMode=mode;
     let leaf = this.app.workspace.getLeavesOfType(VIEW)[0];
     if (!leaf) { leaf = this.app.workspace.getLeaf('tab'); await leaf.setViewState({ type: VIEW, active: true }); }
     else if (typeof leaf.view.render !== 'function') { await leaf.setViewState({ type: 'empty' }); await leaf.setViewState({ type: VIEW, active: true }); }
+    leaf.view.render();
+    for(const old of this.app.workspace.getLeavesOfType(TEXT_VIEW))old.detach();
     this.app.workspace.revealLeaf(leaf);
   }
-  async openText() { await this.ensureTextSupport();let leaf=this.app.workspace.getLeavesOfType(TEXT_VIEW)[0];if(!leaf){leaf=this.app.workspace.getLeaf('tab');await leaf.setViewState({type:TEXT_VIEW,active:true});}this.app.workspace.revealLeaf(leaf); }
+  async openText() { await this.ensureTextSupport();await this.open('text'); }
   async openTextDatabase() {await this.ensureTextSupport();await this.app.workspace.getLeaf('tab').openFile(this.app.vault.getAbstractFileByPath(textDatabasePath));}
   root() { return this.app.vault.adapter.getBasePath(); }
   async pickOutputFolder() {
@@ -252,7 +255,7 @@ module.exports = class GptWebBatchImages extends Plugin {
             debugPort: 9333, profileDir: this.profile(), enforceDedicatedHiddenBrowser: false },
           tracePath: path.join(taskFolder, `${mode}-trace.jsonl`), outputFiles: [], ...extra,
         } });
-        if (message.type === 'progress') { if(job.kind==='text' && message.copyPending){job.pendingCopyUrl=message.conversationUrl;void this.persist();} const key = message.text || message.phase; if (key && key !== lastProgress) { lastProgress = key; armTimeout(); } if (message.conversationUrl) job.conversationUrls = [...new Set([...(job.conversationUrls || []),message.conversationUrl])]; job.phase = (mode === 'image' && !extra.batchMode ? '第 ' + ((job.imageStageIndex || 0) + 1) + '/' + job.options.count + ' 张 · ' : '') + (message.text || message.phase); this.refresh(); }
+        if (message.type === 'progress') { if(message.copyPending){if(job.kind==='text')job.pendingCopyUrl=message.conversationUrl;else job.resumeCopyUrl=message.conversationUrl;void this.persist();} const key = message.text || message.phase; if (key && key !== lastProgress) { lastProgress = key; armTimeout(); } if (message.conversationUrl) job.conversationUrls = [...new Set([...(job.conversationUrls || []),message.conversationUrl])]; job.phase = (mode === 'image' && !extra.batchMode ? '第 ' + ((job.imageStageIndex || 0) + 1) + '/' + job.options.count + ' 张 · ' : '') + (message.text || message.phase); this.refresh(); }
         if (message.type === 'error') finish(new Error(message.error));
         if (message.type === 'result') finish(null, message);
       });
@@ -413,7 +416,7 @@ Object.assign(module.exports.prototype,require('./text-service'));
 class ImageView extends ItemView {
   constructor(leaf, plugin) { super(leaf); this.plugin = plugin; }
   getViewType() { return VIEW; }
-  getDisplayText() { return 'GPT网页批量生图'; }
+  getDisplayText() { return 'GPT网页批量生成'; }
   getIcon() { return 'image-plus'; }
   async onOpen() { this.render(); }
   action(parent, title, handler) {
@@ -421,13 +424,25 @@ class ImageView extends ItemView {
     button.onclick = async () => { button.disabled = true; try { await handler(); } catch (error) { new Notice(error.message, 10000); } finally { button.disabled = false; } };
     return button;
   }
+  async openFile(file){return TextView.prototype.openFile.call(this,file);}
   render() {
-    const el = this.contentEl; el.empty(); el.addClass('gpt-web-images');
+    const el=this.contentEl;el.empty();el.addClass('gpt-web-images');
+    el.createEl('h2',{text:'GPT网页批量生成'});
+    const nav=el.createDiv({cls:'gpt-web-actions'});
+    for(const [mode,label]of [['image','图片生成'],['text','文案生成']]){
+      const b=this.action(nav,label,async()=>{this.plugin.state.panelMode=mode;await this.plugin.persist();this.render();});
+      b.setAttribute('aria-pressed',String((this.plugin.state.panelMode||'image')===mode));
+    }
+    const body=el.createDiv();
+    if(this.plugin.state.panelMode==='text')TextView.prototype.render.call(this,body);
+    else this.renderImage(body);
+  }
+  renderImage(container = this.contentEl) {
+    const el = container; el.empty(); el.addClass('gpt-web-images');
     const plugin = this.plugin, state = plugin.state, options = state.options;
     el.createEl('h2', { text: 'GPT网页批量生图' });
     el.createEl('p', { text: '选择笔记 → 生成文案与提示词 → ChatGPT 网页生图 → 保存到所选输出目录。网页模型由 ChatGPT 决定，参数作为提示词偏好。' });
     const actions = el.createDiv({ cls: 'gpt-web-actions' });
-    this.action(actions, 'GPT网页—批量文案生成', () => plugin.openText());
     this.action(actions, '打开 GPT生图数据库表格', () => plugin.openDatabase());
     this.action(actions, '检查运行环境', async () => new Notice(await plugin.checkRuntime()));
     this.action(actions, '打开 ChatGPT / 首次登录', () => plugin.login());
@@ -552,6 +567,7 @@ class ImageView extends ItemView {
       if (job.error) row.createEl('div', { text: job.error });
       if (job.references?.length) row.createEl('small', { text: '本次选取 ' + job.references.length + ' 张参考图：' + job.references.map(file => path.basename(file)).join('；') });
       if (job.outputPath) this.action(row, '打开任务目录', () => require('electron').shell.openPath(resolveOutputFolder(plugin.root(), job.outputPath)));
+      if (['failed','interrupted'].includes(job.status))this.action(row,'重试未完成任务',async()=>{job.status='queued';delete job.error;plugin.paused=false;await plugin.persist();void plugin.drain();this.render();});
       if (job.status === 'queued') this.action(row, '取消排队', async () => { job.status = 'cancelled'; await plugin.persist(); this.render(); });
       this.action(row, job.status === 'running' ? '停止并删除' : '删除记录', () => plugin.deleteQueueItem(job.id));
     });

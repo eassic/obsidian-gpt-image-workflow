@@ -96,14 +96,14 @@ async function waitForSubmitConfirmed(page, composer, beforeUserTurnCount, befor
   return null;
 }
 
-export async function fillComposer(page, message, { timeoutMs = 30000, fillTimeoutMs = 2000 } = {}) {
+export async function fillComposer(page, message, { timeoutMs = 90000, fillTimeoutMs = 2000, onTrace } = {}) {
   const started = Date.now(); let lastError;
   while (Date.now() - started < timeoutMs) {
     try {
       const composer = await waitForComposer(page, {timeoutMs: Math.min(2500, timeoutMs - (Date.now() - started))});
       const matches = value => value.replace(/\s/g,'') === String(message).replace(/\s/g,'');
       if (matches(await readComposerText(composer))) return composer;
-      try { await composer.fill(message, {timeout:fillTimeoutMs}); }
+      try { await composer.fill(message, {force:true,timeout:fillTimeoutMs}); }
       catch (error) {
         const live = await waitForComposer(page, {timeoutMs:2500});
         if (matches(await readComposerText(live))) return live;
@@ -112,7 +112,7 @@ export async function fillComposer(page, message, { timeoutMs = 30000, fillTimeo
       const actual = await readComposerText(composer);
       if (actual.replace(/\s/g,'') !== String(message).replace(/\s/g,'')) throw new Error('输入框重载后文字未保留');
       return composer;
-    } catch (error) { lastError=error; await page.waitForTimeout(150); }
+    } catch (error) { lastError=error;if(onTrace)await onTrace("composer:waiting-for-live-editor",{waitedMs:Date.now()-started,error:error.message.slice(0,180)}).catch(()=>{}); await page.waitForTimeout(150); }
   }
   throw new Error('填写ChatGPT当前输入框失败，未发送任何新请求：' + (lastError?.message || '页面持续重载'));
 }

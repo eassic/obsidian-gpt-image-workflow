@@ -7,3 +7,5 @@
 .gpt-web-job { border: 1px solid var(--background-modifier-border); border-radius: 8px; padding: 12px; margin: 8px 0; overflow-wrap: anywhere; }
 .gpt-web-job button { margin: 6px 6px 0 0; }
 .gpt-web-images .setting-item { gap: 20px; }
+
+.gpt-web-actions button[aria-pressed="true"] { background: var(--interactive-accent); color: var(--text-on-accent); }

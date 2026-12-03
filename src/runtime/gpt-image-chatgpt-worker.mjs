@@ -1,3 +1,4 @@
+import { prepareCopySession } from './copy-session-recovery.mjs';
 import { collectCompletedReply } from './batch-collector.mjs';
 import { readComposerState } from './composer-state.mjs';
 import { acquireTaskPage } from './task-page.mjs';
@@ -1381,14 +1382,14 @@ async function runBrowserTask(payload) {
     referenceFiles: await getLocalFileStats(Array.isArray(payload.referenceFiles) ? payload.referenceFiles : []),
   });
 
-  const session = await openChatgptSession({
+  let session = await openChatgptSession({
     baseUrl,
     lifecycleConfig: payload.lifecycleConfig || {},
     tracePath,
   });
 
   try {
-    session.page = await acquireTaskPage(session.page, payload.taskId, mode !== 'cleanup');
+    if(mode!=='copy'||payload.resumeCopyUrl)session.page = await acquireTaskPage(session.page, payload.taskId, mode !== 'cleanup');
     if (mode === 'copy' && payload.resumeCopyUrl) {
       if (!/^https:\/\/chatgpt\.com\/c\//.test(payload.resumeCopyUrl)) throw new Error('恢复链接必须是 ChatGPT 对话');
       await gotoWithSingleRetry(session.page, payload.resumeCopyUrl);
@@ -1404,7 +1405,14 @@ async function runBrowserTask(payload) {
       await writeTrace(tracePath, 'copy:open-chat:start', {
         baseUrl,
       });
-      if(payload.copyExistingUrl){if(!/^https:\/\/chatgpt\.com\/c\/[a-f0-9-]{36}$/i.test(payload.copyExistingUrl))throw new Error('无效文案会话');if(session.page.url()!==payload.copyExistingUrl)await gotoWithSingleRetry(session.page,payload.copyExistingUrl);await waitForComposer(session.page);}else await openNewChat(session.page, baseUrl, {tracePath,tracePrefix:'copy:open-chat'});
+      session = await prepareCopySession(session,async current=>{
+        current.page=await acquireTaskPage(current.page,payload.taskId);
+        const session=current;
+        if(payload.copyExistingUrl){if(!/^https:\/\/chatgpt\.com\/c\/[a-f0-9-]{36}$/i.test(payload.copyExistingUrl))throw new Error('无效文案会话');if(session.page.url()!==payload.copyExistingUrl)await gotoWithSingleRetry(session.page,payload.copyExistingUrl);await waitForComposer(session.page);}else await openNewChat(session.page, baseUrl, {tracePath,tracePrefix:'copy:open-chat'});
+      },()=>openChatgptSession({baseUrl,lifecycleConfig:payload.lifecycleConfig||{},tracePath}),async error=>{
+        await writeTrace(tracePath,'copy:prepare-page-recovery',{error:formatError(error),beforeSubmission:true});
+        emit('progress',{text:'文案尚未发送，正在重新连接并恢复任务网页'});
+      });
       await session.page.evaluate(name=>window.name=name,'gpt-web-batch-images:'+payload.taskId);
       await writeTrace(tracePath, 'copy:open-chat:done', {
         url: session.page.url(),
