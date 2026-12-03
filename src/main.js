@@ -9,6 +9,7 @@ const {remapReferences}=require('./workflow-references');
 const {createImageTasks,planImageRounds}=require('./image-batch-plan');
 const {projectLayout}=require('./project-layout');
 const {localToolDirectory}=require('./local-tools');
+const {LocalSyncPolicy}=require('./sync-policy');
 const {TEXT_VIEW}=require('./text-workflow');
 const {TextView}=require('./text-view');
 const VIEW = 'gpt-web-batch-images';
@@ -65,8 +66,15 @@ module.exports = class GptWebBatchImages extends Plugin {
       remapReferences(this.state,oldPath,file.path,this.root());this.detectWorkRoot();await this.syncWorkflowReferences();this.refresh();
     }));
     this.registerInterval(window.setInterval(() => this.tick().catch(error => new Notice(error.message)), 15000));
+    this.localSyncPolicy = new LocalSyncPolicy(this);
+    this.addCommand({ id: 'scan-local-sync', name: '扫描并排除本机工具与大型任务', callback: async () => {
+      try { const result = await this.localSyncPolicy.scan(); new Notice(result.disabled ? '自动排除已关闭，请在插件设置中开启' : result.available ? `本机目录检查完成，新增排除 ${result.added.length} 个` : '当前Obsidian Sync接口不可用，未修改同步设置'); }
+      catch (error) { new Notice(error.message); }
+    } });
+    this.addCommand({ id: 'open-local-sync-report', name: '打开本机同步排除记录', callback: () => require('electron').shell.openPath(this.localSyncPolicy.file) });
+    try { await this.localSyncPolicy.start(); } catch (error) { new Notice('本机同步规则未启动：' + error.message); }
   }
-  onunload() { this.stopped = true; this.child?.kill(); }
+  onunload() { this.stopped = true; this.child?.kill(); this.localSyncPolicy?.stop(); }
   async persist() { await this.saveData(this.state); }
   refresh() { for(const type of [VIEW,TEXT_VIEW])this.app.workspace.getLeavesOfType(type).forEach(leaf => { if (typeof leaf.view.render === 'function') leaf.view.render(); }); }
   refreshQueue() { for(const type of [VIEW,TEXT_VIEW])for(const leaf of this.app.workspace.getLeavesOfType(type)){const el=leaf.view.contentEl?.querySelector('.gpt-queue-card');if(el){el.empty();el.createEl('h3',{text:'共享队列'});renderSharedQueue(leaf.view,el);}} }
@@ -595,5 +603,8 @@ class ImageSettings extends PluginSettingTab {
     for (const [key, label] of [['chromePath', 'Chrome 可执行文件']]) {
       new Setting(this.containerEl).setName(label).addText(text => text.setValue(this.plugin.state[key]).onChange(async value => { this.plugin.state[key] = value.trim(); await this.plugin.persist(); }));
     }
+    this.containerEl.createEl('h3', { text: '本机工具与大型任务同步规则' });
+    new Setting(this.containerEl).setName('自动排除本机运行目录').setDesc('默认开启；识别依赖、模型、缓存、大型工具和任务。只追加文件夹排除，不改变媒体类型开关、不删除云端文件。规则和记录仅保存在本机。').addToggle(toggle => toggle.setValue(this.plugin.localSyncPolicy?.settings.enabled ?? true).onChange(value => this.plugin.localSyncPolicy.setEnabled(value)));
+    new Setting(this.containerEl).setName('检查同步排除').setDesc('大型工具默认64MB，任务非媒体数据默认128MB；业务根目录不会因体积被整体排除。').addButton(button => button.setButtonText('立即扫描').onClick(async () => { const result = await this.plugin.localSyncPolicy.scan(); new Notice(result.disabled ? '请先开启自动排除' : `新增排除 ${result.added.length} 个文件夹`); })).addButton(button => button.setButtonText('查看本机记录').onClick(() => require('electron').shell.openPath(this.plugin.localSyncPolicy.file)));
   }
 }
