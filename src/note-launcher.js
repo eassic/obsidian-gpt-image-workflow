@@ -7,7 +7,10 @@ function noteLaunchActions(filePath, fields = {}) {
     return [{ kind: 'panel', mode: 'image', label: '打开图片生成' }, { kind: 'panel', mode: 'text', label: '打开文案生成' }, { kind: 'folder', tool: 'gpt-batch', location: 'project', label: '打开本机项目目录' }];
   }
   if (fields['资产角色'] === '工具说明' && /^[a-z0-9-]+$/.test(fields['工具ID'] || '')) {
-    return [{ kind: 'folder', tool: fields['工具ID'], location: 'project', label: '打开本机项目目录' }, { kind: 'folder', tool: fields['工具ID'], location: 'runtime', label: '打开运行目录' }, { kind: 'folder', tool: fields['工具ID'], location: 'assets', label: '打开素材目录' }];
+    const actions = [{ kind: 'folder', tool: fields['工具ID'], location: 'launch', label: fields['启动按钮'] || (fields['工具类型'] === '脚本' ? '运行脚本' : '打开工具') }, { kind: 'folder', tool: fields['工具ID'], location: 'project', label: '打开本机项目目录' }];
+    if (fields['支持运行目录']) actions.push({ kind: 'folder', tool: fields['工具ID'], location: 'runtime', label: '打开运行目录' });
+    if (fields['支持素材目录']) actions.push({ kind: 'folder', tool: fields['工具ID'], location: 'assets', label: '打开素材目录' });
+    return actions;
   }
   return [];
 }

@@ -8,7 +8,7 @@ const { selectReferences } = require('./reference-selection');
 const {remapReferences}=require('./workflow-references');
 const {createImageTasks,planImageRounds}=require('./image-batch-plan');
 const {projectLayout}=require('./project-layout');
-const {localToolDirectory}=require('./local-tools');
+const {localToolDirectory,launchLocalTool}=require('./local-tools');
 const {LocalSyncPolicy}=require('./sync-policy');
 const {launchWorkflow,attachNoteLaunchers}=require('./note-launcher');
 const {TEXT_VIEW}=require('./text-workflow');
@@ -40,6 +40,11 @@ module.exports = class GptWebBatchImages extends Plugin {
     this.addRibbonIcon('image-plus', 'GPT网页批量生成', () => this.open());
     const openLocalTool = async (tool, location = 'project') => {
       try {
+        if (location === 'launch') {
+          const result = await launchLocalTool(tool, { app: this.app, shell: require('electron').shell, onComplete: result => new Notice(result.code === 0 ? '工具运行完成，日志仅保存在本机' : `工具运行结束（${result.code ?? result.signal}），请查看本机日志`, 10000) });
+          if (result.kind === 'script') new Notice('工具已在后台启动，日志仅保存在本机');
+          return;
+        }
         const folder = await localToolDirectory(tool, location);
         const error = await require('electron').shell.openPath(folder);
         if (error) throw new Error(error);
