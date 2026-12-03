@@ -9,3 +9,40 @@
 .gpt-web-images .setting-item { gap: 20px; }
 
 .gpt-web-actions button[aria-pressed="true"] { background: var(--interactive-accent); color: var(--text-on-accent); }
+.gpt-web-images { box-sizing: border-box; width:100%; height:100%; max-width:none; padding:16px; margin:0; display:flex; flex-direction:column; gap:12px; overflow:hidden; container: gpt-generator / inline-size; font-size:14px; }
+.gpt-generator-header { display:flex; align-items:center; justify-content:space-between; gap:16px; flex:none; }
+.gpt-generator-header h2 { margin:0; font-size:20px; }
+.gpt-generator-header .gpt-web-actions { margin:0; }
+.gpt-generator-body { flex:1; min-height:0; }
+.gpt-workspace { display:grid; grid-template-columns:minmax(0,1.12fr) minmax(0,1fr) minmax(0,.9fr); gap:12px; height:100%; min-height:0; }
+.gpt-card { min-width:0; min-height:0; padding:16px; border:1px solid var(--background-modifier-border); border-radius:12px; background:var(--background-primary); overflow:auto; scrollbar-gutter:stable; }
+.gpt-card h3 { margin:0 0 12px; font-size:16px; }
+.gpt-card p { margin:8px 0; line-height:1.5; }
+.gpt-card small { font-size:12px; line-height:1.5; }
+.gpt-card .gpt-web-actions { gap:6px; margin:8px 0; }
+.gpt-card button { height:auto; min-height:30px; white-space:normal; font-size:13px; }
+.gpt-card input:not([type=checkbox]):not([type=file]),.gpt-card select { min-width:0; max-width:100%; font-size:13px; }
+.gpt-card .setting-item { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1.1fr); padding:7px 0; gap:10px; min-height:44px; border:none; background:none; }
+.gpt-card .setting-item-info { min-width:0; }
+.gpt-card .setting-item-name { font-size:13px; line-height:1.4; }
+.gpt-card .setting-item-description { display:none; }
+.gpt-card .setting-item-control { min-width:0; padding:0; justify-content:flex-end; }
+.gpt-card .setting-item-control input:not([type=checkbox]),.gpt-card .setting-item-control select { width:100%; }
+.gpt-settings-card .setting-item:has(input[type=text]) { grid-template-columns:1fr; gap:5px; }
+.gpt-card textarea { box-sizing:border-box; min-height:110px; height:130px; max-height:200px; margin:10px 0; font-size:14px; line-height:1.5; }
+.gpt-fold { border-top:1px solid var(--background-modifier-border); padding:10px 0; }
+.gpt-fold summary { cursor:pointer; font-size:13px; line-height:1.4; overflow-wrap:anywhere; }
+.gpt-fold[open] summary { margin-bottom:10px; }
+.gpt-card .gpt-web-note-list { max-height:160px; font-size:12px; }
+.gpt-task-card { display:flex; flex-direction:column; align-items:stretch; }
+.gpt-submit { margin-top:auto; padding-top:16px; flex:none; }
+.gpt-submit button { width:100%; background:var(--interactive-accent); color:var(--text-on-accent); min-height:38px; margin-top:8px; }
+.gpt-queue-card { display:flex; flex-direction:column; overflow:hidden; }
+.gpt-queue-list { min-height:0; overflow:auto; flex:1; }
+.gpt-queue-list .gpt-web-job { padding:10px; margin:0 0 10px; font-size:13px; }
+.gpt-queue-list strong { display:block; font-size:13px; overflow-wrap:anywhere; }
+.gpt-queue-list .gpt-web-job button { margin:5px 5px 0 0; }
+@container gpt-generator (max-width: 860px) { .gpt-workspace { grid-template-columns:1fr 1fr; grid-template-rows:minmax(0,1fr) 190px; } .gpt-queue-card { grid-column:1 / -1; } }
+@container gpt-generator (max-width: 560px) { .gpt-web-images { overflow:auto; } .gpt-workspace { display:flex; flex-direction:column; height:auto; } .gpt-card { flex:none; max-height:600px; } .gpt-queue-card { height:250px; } }
+
+.gpt-template-row select { width:100%; }
