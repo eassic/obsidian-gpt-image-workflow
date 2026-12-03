@@ -8,6 +8,7 @@ const { selectReferences } = require('./reference-selection');
 const {remapReferences}=require('./workflow-references');
 const {createImageTasks,planImageRounds}=require('./image-batch-plan');
 const {projectLayout}=require('./project-layout');
+const {localToolDirectory}=require('./local-tools');
 const {TEXT_VIEW}=require('./text-workflow');
 const {TextView}=require('./text-view');
 const VIEW = 'gpt-web-batch-images';
@@ -35,6 +36,15 @@ module.exports = class GptWebBatchImages extends Plugin {
     this.addCommand({id:'open-text',name:'打开 GPT网页—批量文案生成',callback:()=>this.openText()});
     this.addCommand({id:'open-text-database',name:'打开批量文案数据库',callback:()=>this.openTextDatabase()});
     this.addRibbonIcon('image-plus', 'GPT网页批量生成', () => this.open());
+    const openLocalTool = async (tool, location = 'project') => {
+      try {
+        const folder = await localToolDirectory(tool, location);
+        const error = await require('electron').shell.openPath(folder);
+        if (error) throw new Error(error);
+      } catch (error) { new Notice(error.message, 10000); }
+    };
+    this.registerObsidianProtocolHandler('snowman-toolkit', params => openLocalTool(params.tool || 'reading-notes', params.open || 'project'));
+    this.addCommand({ id: 'open-local-tools', name: '打开本机工具项目目录', callback: () => openLocalTool('reading-notes') });
     this.addCommand({ id: 'open', name: '打开批量生成面板', callback: () => this.open() });
     this.addCommand({ id: 'open-database', name: '打开 GPT生图数据库表格', callback: () => this.openDatabase() });
     this.addCommand({ id: 'use-note', name: '用当前笔记制作图文', callback: async () => {
