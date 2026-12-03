@@ -35,6 +35,7 @@ function renderDatabase() {
 
 function applyLiveFields(options, properties) {
   const next = { ...options };
+  next.tableSchema = properties['表格结构'] === '深圳资源9列' ? 'shenzhen-resource-9' : undefined;
   next.requireConcreteTableData = properties['数据生成方式'] === '按规则组合具体数据';
   if (Object.prototype.hasOwnProperty.call(properties, '参考图片方向')) next.imageTemplate = String(properties['参考图片方向'] || '');
   const ratio = String(properties['图片比例'] || '').match(/\d+(?:\.\d+)?\s*:\s*\d+/)?.[0];

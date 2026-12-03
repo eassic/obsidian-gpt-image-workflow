@@ -23,7 +23,7 @@ function normalizeOptions(raw = {}) {
 function buildCopyPrompt(options, context) {
   return [
     options.copyTemplate || '你是图文策划。严格依据用户任务和所选笔记明确给出的业务规则、数据区间及组合方式，生成可直接渲染的图片文案和图片提示词。对于明确要求按区间或枚举组合数据的模板，按其规则填写具体数字，不要擅自改成待核实等占位内容。对于未授权组合、未提供的数据，不自行添加业务事实。',
-    options.requireConcreteTableData ? '本次是按用户给定规则组合数据的资源表格模板。必须给每一行填写具体的地区、公司名称、年限、注册资金和转让价，价格遵守地区区间，注册资金使用模板枚举，年限有具体数字。禁止输出待核实、待确认、待补充、未知、待定、未提供、仅供参考、非已核验在售资源、行业类型示例等占位或声明。底部严格只放模板规定的2到3个优势短句。笔记中的来源、维护说明和数据性质说明不属于图片正文，不要渲染。' : '',
+    options.tableSchema === 'shenzhen-resource-9' ? '本模板必须使用固定9列及固定顺序：序号｜区域｜行业方向｜成立年限｜纳税人类型｜票据情况｜银行情况｜异常记录｜区间。每张15到20行数据，不含表头。序号从1连续编号。区域使用深圳各区；每格填写明确值，区间使用带W单位的数字范围。禁止改回公司名称、注册资金、转让价等旧5列，禁止增删或随机交换列。底部保留2到3个优势短句，不把维护说明写进图片。' : options.requireConcreteTableData ? '本次是按用户给定规则组合数据的资源表格模板。必须给每一行填写具体的地区、公司名称、年限、注册资金和转让价，价格遵守地区区间，注册资金使用模板枚举，年限有具体数字。禁止输出待核实、待确认、待补充、未知、待定、未提供、仅供参考、非已核验在售资源、行业类型示例等占位或声明。底部严格只放模板规定的2到3个优势短句。笔记中的来源、维护说明和数据性质说明不属于图片正文，不要渲染。' : '',
     '每个图片提示词指定不同的背景、主色与表格行样式，避免整批只换标题。背景可用渐变、低对比网格、细点阵、几何色块、细纹或抽象曲线，保持文字区域清晰，禁止仿真拍摄。',
     '只输出 JSON：{"文案列表":[{"标题":"string","正文文案":"string","图片提示词":"string"}]}。',
     `文案列表必须正好 ${options.count} 条，每条对应一张独立图片，同风格但不重复。`,
@@ -46,7 +46,8 @@ function parseCopyItems(text, count, options = {}) {
     const exactText = String(item['正文文案'] || '').trim();
     const imagePrompt = String(item['图片提示词'] || '').trim();
     if (!exactText || !imagePrompt) throw new Error(`第 ${index + 1} 条缺少正文文案或图片提示词`);
-    if (options.requireConcreteTableData) validateConcreteTable(exactText, index + 1);
+    if (options.tableSchema === 'shenzhen-resource-9') validateShenzhenResourceTable(exactText, index + 1);
+    else if (options.requireConcreteTableData) validateConcreteTable(exactText, index + 1);
     return { title: String(item['标题'] || ''), exactText, imagePrompt };
   });
 }
@@ -67,6 +68,24 @@ function validateConcreteTable(text, index) {
     const amount = Number(price.replace(/[元￥¥,，\s]/g, ''));
     if (!['深圳', '广州'].includes(city) || !company.includes('**') || !/\d/.test(age) || !/\d/.test(capital) || !Number.isFinite(amount) || amount < (city === '深圳' ? 3000 : 1500) || amount > (city === '深圳' ? 4500 : 4000)) throw new Error(`第 ${index} 张存在缺少数字或超出地区价格范围的数据行`);
   }
+}
+
+function validateShenzhenResourceTable(text, index) {
+  if (/待核实|待确认|待补充|未知|待定|未提供|仅供参考|非已核验|行业类型示例/.test(text)) throw new Error('第 '+index+' 张含占位文字');
+  const columns=['序号','区域','行业方向','成立年限','纳税人类型','票据情况','银行情况','异常记录','区间'];
+  const split=line=>line.trim().replace(/^[|｜]|[|｜]$/g,'').split(/[|｜\t]/).map(value=>value.trim());
+  const lines=text.split(/\r?\n/), header=lines.findIndex(line=>split(line)[0]==='序号');
+  if(header<0 || JSON.stringify(split(lines[header]))!==JSON.stringify(columns)) throw new Error('第 '+index+' 张必须为固定9列且顺序与参考图一致');
+  const rows=lines.slice(header+1).filter(line=>!/^[-—:|｜\s]+$/.test(line)&&(/^[\s|｜]*\d+\s*[|｜\t]/.test(line)||(line.match(/[|｜\t]/g)||[]).length>=8)).map(split);
+  if(rows.length<15 || rows.length>20) throw new Error('第 '+index+' 张必须有15到20行数据，不含表头');
+  rows.forEach((row,i)=>{
+    if(row.length!==9 || row.some(value=>!value) || row[0]!==String(i+1)) throw new Error('第 '+index+' 张第 '+(i+1)+' 行列数、内容或序号不正确');
+    if(!['福田','罗湖','南山','宝安','龙岗','龙华','光明','坪山','盐田','大鹏'].includes(row[1])) throw new Error('第 '+index+' 张区域须使用深圳各区');
+    const age=row[3].match(/^(\d+)(?:[-~～—–至](\d+))?年$/);
+    const range=row[8].match(/^(\d+(?:\.\d+)?)W\s*[-~～—–至]\s*(\d+(?:\.\d+)?)W$/i);
+    if(!age || Number(age[1])<=0 || age[2]&&Number(age[2])<Number(age[1]) || !range || Number(range[1])<=0 || Number(range[2])<Number(range[1])) throw new Error('第 '+index+' 张年限或W金额区间不正确');
+    if(!['小规模','一般纳税人'].includes(row[4]) || !['0申报','未开票','少量普票','零星开票'].includes(row[5]) || !['基本户已开无流水','基本户未开'].includes(row[6]) || row[7]!=='正常无异常') throw new Error('第 '+index+' 张纳税、票据、银行或异常字段不符合模板');
+  });
 }
 
 function taskFolderName(options, now = new Date()) {

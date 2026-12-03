@@ -1,0 +1,9 @@
+const {test}=require('node:test');const assert=require('node:assert/strict');const flow=require('../src/workflow');const db=require('../src/database');
+const header='序号｜区域｜行业方向｜成立年限｜纳税人类型｜票据情况｜银行情况｜异常记录｜区间';
+const body=n=>'科技公司转让\n'+header+'\n'+Array.from({length:n},(_,i)=>(i+1)+'｜'+['福田','罗湖','南山','宝安'][i%4]+'｜科技信息｜1-3年｜小规模｜0申报｜基本户已开无流水｜正常无异常｜0.8W-1.6W').join('\n')+'\n可迁出｜资料齐全';
+const parse=text=>flow.parseCopyItems(JSON.stringify({文案列表:[{正文文案:text,图片提示词:'数字平面表格'}]}),1,{requireConcreteTableData:true,tableSchema:'shenzhen-resource-9'});
+test('new schema accepts 15 and 20 data rows',()=>{assert.equal(parse(body(15)).length,1);assert.equal(parse(body(20)).length,1);});
+test('new schema rejects old row count and more than 20 rows',()=>{for(const n of [10,12,14,21])assert.throws(()=>parse(body(n)),/15到20/);});
+test('exact nine columns and order cannot be replaced, swapped or expanded',()=>{assert.throws(()=>parse(body(15).replace(header,header+'｜注册资金')),/固定9列/);assert.throws(()=>parse(body(15).replace(header,header.replace('区域｜行业方向','行业方向｜区域'))),/固定9列/);assert.throws(()=>parse(body(15).replace('基本户已开无流水｜正常无异常','基本户已开无流水')));});
+test('rows reject placeholders, numbering gaps and inverted numeric ranges',()=>{assert.throws(()=>parse(body(15).replace('0.8W-1.6W','待核实')));assert.throws(()=>parse(body(15).replace('2｜罗湖','3｜罗湖')));assert.throws(()=>parse(body(15).replace('0.8W-1.6W','2.0W-1.0W')));});
+test('note properties select schema and prompt does not inject old five-column rule',()=>{const options=db.applyLiveFields({}, {'表格结构':'深圳资源9列','数据生成方式':'按规则组合具体数据'});assert.equal(options.tableSchema,'shenzhen-resource-9');const prompt=flow.buildCopyPrompt({...options,count:1},'new note');assert.ok(prompt.includes(header));assert.ok(prompt.includes('15到20行'));assert.ok(!prompt.includes('必须给每一行填写具体的地区、公司名称、年限、注册资金和转让价'));assert.equal(db.applyLiveFields(options,{}).tableSchema,undefined);});
