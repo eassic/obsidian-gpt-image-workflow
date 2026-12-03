@@ -1,6 +1,6 @@
 const { createHash } = require("node:crypto");
 const TEXT_VIEW = "gpt-web-batch-copy";
-const textDefaults = { groupCount: 1, workflowPath: "GPT网页批量生图/公司转让工作流/公司转让-估值文案生成工作流/每组6个估值版本.md", deleteChatsAfterSave: true };
+const textDefaults = { groupCount: 1, workflowPath: "GPT网页批量生图/公司转让工作流/公司转让-估值文案生成工作流/GPT网页批量文案.md", deleteChatsAfterSave: true };
 const textDatabasePath = "GPT网页批量生图/GPT网页版批量文案生成.base";
 function groupCount(value) {
   const n = Number(value);
@@ -68,6 +68,6 @@ function renderTextDatabase() {
   ].flatMap(([name, filter, order]) => ["  - type: table", "    name: " + name, "    filters:", "      and:", "        - " + filter, ...name === "工作流模板" ? [] : ['        - file.inFolder("GPT网页批量生图/文案生成结果")'], "    rowHeight: tall", "    order:", ...order.map((v) => "      - " + v)]), ""].join("\n");
 }
 function defaultTextWorkflow() {
-  return frontmatter({ "工作流类型": "GPT网页批量文案", "行业": "公司转让", "平台": "文案素材", "每组条数": 6, "知识库引用": "[[财税/公司转让/公司转让估值知识]]", "参考文案": "用户输入N，生成N组公司转让估值文案；每组固定6条。每条包含需求、意向或预算、公司情况、行业、其他情况、实际估值。按引用知识库的规则、结构和样例生成，信息有变化，不能把6条拆成6组。", "状态": "启用" }) + "\n# 每组6个估值版本\n\n用户输入的是生成组数：1组=6条，2组=12条，N组=6×N条。\n\n## 知识库\n\n[[财税/公司转让/公司转让估值知识]]\n\n生成时读取引用笔记最新原文，沿用其估值逻辑与输出样例，不将知识库内容复制为固定快照。\n\n## 输出\n\n每条保留需求、意向/预算、公司情况、行业、其他情况、实际估值。每组6条，按组连续编号。文案保存在仓库并在 [[GPT网页批量生图/GPT网页版批量文案生成.base]] 查看。\n";
+  return frontmatter({ "工作流类型": "GPT网页批量文案", "行业": "公司转让", "平台": "文案素材", "每组条数": 6, "知识库引用": "[[财税/公司转让/公司转让估值知识]]", "参考文案": "用户输入N，生成N组公司转让估值文案；每组固定6条。每条包含需求、意向或预算、公司情况、行业、其他情况、实际估值。按引用知识库的规则、结构和样例生成，信息有变化，不能把6条拆成6组。", "状态": "启用" }) + "\n# GPT网页批量文案\n\n用户输入的是生成组数：1组=6条，2组=12条，N组=6×N条。\n\n## 知识库\n\n[[财税/公司转让/公司转让估值知识]]\n\n生成时读取引用笔记最新原文，沿用其估值逻辑与输出样例，不将知识库内容复制为固定快照。\n\n## 输出\n\n每条保留需求、意向/预算、公司情况、行业、其他情况、实际估值。每组6条，按组连续编号。文案保存在仓库并在 [[GPT网页批量生图/GPT网页版批量文案生成.base]] 查看。\n";
 }
 module.exports = { TEXT_VIEW, textDefaults, textDatabasePath, groupCount, textPrompt, parseTextGroups, caseFingerprint, frontmatter, caseText, renderTextDatabase, defaultTextWorkflow };

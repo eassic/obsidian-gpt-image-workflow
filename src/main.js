@@ -45,6 +45,13 @@ module.exports = class GptWebBatchImages extends Plugin {
     }
     await this.ensureDatabase();
     await this.ensureTextSupport();
+    this.registerEvent(this.app.vault.on('rename',async(file,oldPath)=>{
+      const selected=this.state.textOptions.workflowPath;
+      if(selected===oldPath||selected.startsWith(oldPath+'/')){
+        this.state.textOptions.workflowPath=file.path+selected.slice(oldPath.length);
+        await this.persist();this.refresh();
+      }
+    }));
     this.registerInterval(window.setInterval(() => this.tick().catch(error => new Notice(error.message)), 15000));
   }
   onunload() { this.stopped = true; this.child?.kill(); }

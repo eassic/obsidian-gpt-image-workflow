@@ -20,7 +20,7 @@ async function ensureTextSupport() {
   this.state.textOptions = { ...textDefaults, ...this.state.textOptions };
   await folder(this, "GPT网页批量生图/公司转让工作流/公司转让-估值文案生成工作流");
   await folder(this, "GPT网页批量生图/文案生成结果");
-  const p = textDefaults.workflowPath, found = this.app.vault.getAbstractFileByPath(p);
+  const p = this.state.textOptions.workflowPath, found = this.app.vault.getAbstractFileByPath(p);
   if (!found || !(await this.app.vault.read(found)).trim()) {
     if (found) {
       const backup = path.join(this.pluginDir(), "migration-backups", "每组6个估值版本-初始化前.md");
