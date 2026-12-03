@@ -1,4 +1,4 @@
-const { Plugin, ItemView, PluginSettingTab, Setting, Notice, TFile, normalizePath, parseYaml } = require('obsidian');
+const { Plugin, ItemView, PluginSettingTab, Setting, Notice, Modal, TFile, normalizePath, parseYaml } = require('obsidian');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
@@ -11,6 +11,8 @@ const {projectLayout}=require('./project-layout');
 const {localToolDirectory,launchLocalTool}=require('./local-tools');
 const {LocalSyncPolicy}=require('./sync-policy');
 const {launchWorkflow,attachNoteLaunchers}=require('./note-launcher');
+const {bootstrapFromWorkflows}=require('./vault-bootstrap');
+const {auditToolLinks}=require('./tool-audit');
 const {TEXT_VIEW}=require('./text-workflow');
 const {TextView}=require('./text-view');
 const VIEW = 'gpt-web-batch-images';
@@ -22,6 +24,13 @@ module.exports = class GptWebBatchImages extends Plugin {
     this.state = { options: { ...defaults }, templates: [], schedules: [], queue: [],
       chromePath: 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe', ...await this.loadData() };
     delete this.state.nodePath;
+    if (!this.state.projectLayoutEnabled && !this.state.importedNotionTemplates && !this.state.databaseVersion) {
+      const workflows = [];
+      for (const file of this.app.vault.getMarkdownFiles().filter(f => f.path.includes('/02-工作流与模板/'))) workflows.push({ path: file.path, name: file.basename, fields: readFields(await this.app.vault.read(file), parseYaml) });
+      const rules = this.app.vault.getAbstractFileByPath('00-导航与规范/00-总则-仓库与Agent协作规范.md');
+      const preferred = rules ? readFields(await this.app.vault.read(rules), parseYaml)['默认业务目录'] : undefined;
+      bootstrapFromWorkflows(this.state, workflows, preferred);
+    }
     this.detectWorkRoot();
     this.state.options = normalizeOptions(this.state.options);
     this.state.preferredOutputFolder ??= this.state.options.outputFolder;
@@ -52,10 +61,11 @@ module.exports = class GptWebBatchImages extends Plugin {
     };
     this.registerObsidianProtocolHandler('snowman-toolkit', params => openLocalTool(params.tool || 'reading-notes', params.open || 'project'));
     this.registerObsidianProtocolHandler('gpt-web-batch', async params => {
-      try { const mode = params.mode === 'text' ? 'text' : 'image'; if (params.workflow) await launchWorkflow(this, params.workflow, mode); else await this.open(mode); }
+      try { if(params.action==='audit')return await this.showToolLinkAudit();const mode = params.mode === 'text' ? 'text' : 'image'; if (params.workflow) await launchWorkflow(this, params.workflow, mode); else await this.open(mode); }
       catch (error) { new Notice(error.message, 10000); }
     });
     this.addCommand({ id: 'open-local-tools', name: '打开本机工具项目目录', callback: () => openLocalTool('reading-notes') });
+    this.addCommand({id:'audit-tools',name:'检查全仓库工具入口与关联',callback:()=>this.showToolLinkAudit().catch(error=>new Notice(error.message))});
     this.addCommand({ id: 'open', name: '打开批量生成面板', callback: () => this.open() });
     this.addCommand({ id: 'open-database', name: '打开 GPT生图数据库表格', callback: () => this.openDatabase() });
     this.addCommand({ id: 'use-note', name: '用当前笔记制作图文', callback: async () => {
@@ -83,10 +93,23 @@ module.exports = class GptWebBatchImages extends Plugin {
     } });
     this.addCommand({ id: 'open-local-sync-report', name: '打开本机同步排除记录', callback: () => require('electron').shell.openPath(this.localSyncPolicy.file) });
     try { await this.localSyncPolicy.start(); } catch (error) { new Notice('本机同步规则未启动：' + error.message); }
-    attachNoteLaunchers(this,openLocalTool,error=>new Notice(error.message,10000));
+    attachNoteLaunchers(this,openLocalTool,error=>new Notice(error.message,10000),filePath=>{
+      const file=this.app.vault.getAbstractFileByPath(filePath),data=file&&this.app.metadataCache.getBacklinksForFile(file)?.data;
+      const modal=new Modal(this.app);modal.titleEl.setText('引用此工具的笔记与工作流');
+      const paths=data instanceof Map?[...data.keys()]:Object.keys(data||{});
+      if(!paths.length)modal.contentEl.createEl('p',{text:'暂无引用；在笔记的“使用工具”或“依赖工具”属性中添加本工具笔记链接。'});
+      for(const source of paths){const note=this.app.vault.getAbstractFileByPath(source);if(!note)continue;const row=modal.contentEl.createDiv({cls:'gpt-web-actions'});row.createEl('button',{text:note.basename}).onclick=()=>{this.app.workspace.getLeaf('tab').openFile(note);modal.close();};const fields=this.app.metadataCache.getFileCache(note)?.frontmatter;if(fields?.['资产形式']==='工作流')row.createEl('button',{text:'使用此工作流'}).onclick=()=>{launchWorkflow(this,note.path,note.path.includes('/文案生成/')?'text':'image').catch(e=>new Notice(e.message));modal.close();};}
+      modal.open();
+    });
   }
   onunload() { this.stopped = true; this.child?.kill(); this.localSyncPolicy?.stop(); }
   async persist() { await this.saveData(this.state); }
+  async showToolLinkAudit(){
+    const report=await auditToolLinks(this.app);const folder=path.join(process.env.LOCALAPPDATA,'SnowmanToolkit','audits');await fs.mkdir(folder,{recursive:true});await fs.writeFile(path.join(folder,'tool-links-latest.json'),JSON.stringify(report,null,2));
+    const modal=new Modal(this.app);modal.titleEl.setText('全仓库工具入口检查');modal.contentEl.createEl('p',{text:`工具 ${report.toolCount} 个，工作流 ${report.workflowCount} 个，关联笔记 ${report.usingNoteCount} 篇；发现 ${report.issues.length} 个问题。`});
+    for(const issue of report.issues){const row=modal.contentEl.createDiv();row.createEl('button',{text:issue.file.split('/').pop()}).onclick=()=>this.app.workspace.openLinkText(issue.file,'');row.createEl('span',{text:' '+issue.reason});}
+    if(!report.issues.length)modal.contentEl.createEl('p',{text:'已登记工具启动动作、工作流直达入口、说明及手动兜底检查通过。检查没有执行生成或启动外部应用。'});modal.open();return report;
+  }
   refresh() { for(const type of [VIEW,TEXT_VIEW])this.app.workspace.getLeavesOfType(type).forEach(leaf => { if (typeof leaf.view.render === 'function') leaf.view.render(); }); }
   refreshQueue() { for(const type of [VIEW,TEXT_VIEW])for(const leaf of this.app.workspace.getLeavesOfType(type)){const el=leaf.view.contentEl?.querySelector('.gpt-queue-card');if(el){el.empty();el.createEl('h3',{text:'共享队列'});renderSharedQueue(leaf.view,el);}} }
   async open(mode = 'image') {
