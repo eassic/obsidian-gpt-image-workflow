@@ -46,3 +46,14 @@
 @container gpt-generator (max-width: 560px) { .gpt-web-images { overflow:auto; } .gpt-workspace { display:flex; flex-direction:column; height:auto; } .gpt-card { flex:none; max-height:600px; } .gpt-queue-card { height:250px; } }
 
 .gpt-template-row select { width:100%; }
+.gpt-note-launcher {
+  display: flex;
+  flex: 0 0 auto;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--background-modifier-border);
+  background: var(--background-primary);
+}
+.gpt-note-launcher button { margin: 0; }

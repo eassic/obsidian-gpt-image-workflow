@@ -10,6 +10,7 @@ const {createImageTasks,planImageRounds}=require('./image-batch-plan');
 const {projectLayout}=require('./project-layout');
 const {localToolDirectory}=require('./local-tools');
 const {LocalSyncPolicy}=require('./sync-policy');
+const {launchWorkflow,attachNoteLaunchers}=require('./note-launcher');
 const {TEXT_VIEW}=require('./text-workflow');
 const {TextView}=require('./text-view');
 const VIEW = 'gpt-web-batch-images';
@@ -45,6 +46,10 @@ module.exports = class GptWebBatchImages extends Plugin {
       } catch (error) { new Notice(error.message, 10000); }
     };
     this.registerObsidianProtocolHandler('snowman-toolkit', params => openLocalTool(params.tool || 'reading-notes', params.open || 'project'));
+    this.registerObsidianProtocolHandler('gpt-web-batch', async params => {
+      try { const mode = params.mode === 'text' ? 'text' : 'image'; if (params.workflow) await launchWorkflow(this, params.workflow, mode); else await this.open(mode); }
+      catch (error) { new Notice(error.message, 10000); }
+    });
     this.addCommand({ id: 'open-local-tools', name: '打开本机工具项目目录', callback: () => openLocalTool('reading-notes') });
     this.addCommand({ id: 'open', name: '打开批量生成面板', callback: () => this.open() });
     this.addCommand({ id: 'open-database', name: '打开 GPT生图数据库表格', callback: () => this.openDatabase() });
@@ -73,6 +78,7 @@ module.exports = class GptWebBatchImages extends Plugin {
     } });
     this.addCommand({ id: 'open-local-sync-report', name: '打开本机同步排除记录', callback: () => require('electron').shell.openPath(this.localSyncPolicy.file) });
     try { await this.localSyncPolicy.start(); } catch (error) { new Notice('本机同步规则未启动：' + error.message); }
+    attachNoteLaunchers(this,openLocalTool,error=>new Notice(error.message,10000));
   }
   onunload() { this.stopped = true; this.child?.kill(); this.localSyncPolicy?.stop(); }
   async persist() { await this.saveData(this.state); }
