@@ -1,7 +1,7 @@
 {
   "id": "gpt-web-batch-images",
   "name": "GPT网页批量生图",
-  "version": "0.5.1",
+  "version": "0.6.0",
   "minAppVersion": "1.5.0",
   "description": "独立运行的 ChatGPT 网页批量生图工作流，内置执行器，支持笔记、参考图、提示词、模板和定时队列。",
   "author": "eassic",

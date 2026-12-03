@@ -37,7 +37,7 @@ async function readComposerText(composer) {
       return element.value || '';
     }
     return element.innerText || element.textContent || '';
-  }).catch(() => '');
+  }, undefined, {timeout:1000}).catch(() => '');
   return String(domText || '').trim();
 }
 
@@ -63,7 +63,7 @@ async function clickSendButton(page, timeoutMs) {
 
   while (Date.now() - startedAt < timeoutMs) {
     if ((await sendButton.isVisible().catch(() => false)) && (await sendButton.isEnabled().catch(() => false))) {
-      try { await sendButton.click({timeout:Math.min(2000, Math.max(1,timeoutMs-(Date.now()-startedAt)))}); }
+      try { await sendButton.click({force:true,timeout:Math.min(2000, Math.max(1,timeoutMs-(Date.now()-startedAt)))}); }
       catch(error) { if (!/Timeout/i.test(error.name || error.message)) throw error; }
       return true; // A timed-out click is checked against the new user message before any retry.
     }
@@ -79,7 +79,7 @@ async function waitForSubmitConfirmed(page, composer, beforeUserTurnCount, befor
   while (Date.now() - startedAt < timeoutMs) {
     await page.waitForTimeout(500);
     const [composerText, userTurnCount, busy] = await Promise.all([
-      readComposerText(composer),
+      waitForComposer(page,{timeoutMs:1000}).then(readComposerText).catch(()=>''),
       countUserTurns(page),
       isGenerationBusy(page),
     ]);

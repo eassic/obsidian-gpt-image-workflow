@@ -741,6 +741,7 @@ async function waitForAssistantTurn(page, beforeAssistantCount, timeoutMs, optio
     await ensureNoVisibleWorkflowErrors(page, options);
     const currentAssistantCount = await countAssistantTurns(page);
     if (currentAssistantCount > beforeAssistantCount) return;
+    if (options.previousText !== undefined) { const text=await readLatestAssistantMessage(page);if(text && text!==options.previousText)return; }
     const busy = await isGenerationBusy(page);
     lastHeartbeatAt = await maybeWriteWaitHeartbeat(options.tracePath, options.heartbeatEvent, lastHeartbeatAt, {
       waitKind: 'assistant-turn',
@@ -1395,7 +1396,7 @@ async function runBrowserTask(payload) {
       await waitForGenerationIdle(session.page, 480000, waitOptions);
       const copyResponse = await waitForLatestAssistantJson(session.page, 480000, waitOptions);
       await writeTrace(tracePath, 'copy:recovered-existing-response', { url: payload.resumeCopyUrl, length: copyResponse.length });
-      emit('result', { copyResponse, outputFilePaths: [], downloadMethod: 'none', tracePath });
+      emit('result', { copyResponse, conversationUrl:session.page.url(),outputFilePaths: [], downloadMethod: 'none', tracePath });
       return;
     }
     if (mode === 'copy') {
@@ -1403,10 +1404,7 @@ async function runBrowserTask(payload) {
       await writeTrace(tracePath, 'copy:open-chat:start', {
         baseUrl,
       });
-      await openNewChat(session.page, baseUrl, {
-        tracePath,
-        tracePrefix: 'copy:open-chat',
-      });
+      if(payload.copyExistingUrl){if(!/^https:\/\/chatgpt\.com\/c\/[a-f0-9-]{36}$/i.test(payload.copyExistingUrl))throw new Error('无效文案会话');if(session.page.url()!==payload.copyExistingUrl)await gotoWithSingleRetry(session.page,payload.copyExistingUrl);await waitForComposer(session.page);}else await openNewChat(session.page, baseUrl, {tracePath,tracePrefix:'copy:open-chat'});
       await session.page.evaluate(name=>window.name=name,'gpt-web-batch-images:'+payload.taskId);
       await writeTrace(tracePath, 'copy:open-chat:done', {
         url: session.page.url(),
@@ -1421,14 +1419,15 @@ async function runBrowserTask(payload) {
       const copyStartedAt = Date.now();
       const getRemainingCopyTimeoutMs = () => Math.max(1000, 480000 - (Date.now() - copyStartedAt));
       const beforeAssistantCount = await countAssistantTurns(session.page);
+      copyWaitOptions.previousText = await readLatestAssistantMessage(session.page);
       await writeTrace(tracePath, 'copy:submit-start', {
         beforeAssistantCount,
         promptLength: copyPrompt.length,
       });
       await sendComposerMessage(session.page, copyPrompt, {
-        tracePrefix: 'copy',
-        onTrace: (event, data) => writeTrace(tracePath, event, data),
+        tracePrefix: 'copy',onTrace:(event,data)=>writeTrace(tracePath,event,data),
       });
+      if(/^https:\/\/chatgpt\.com\/c\//.test(session.page.url()))emit('progress',{text:'文案请求已进入当前会话，正在核验回复',conversationUrl:session.page.url(),copyPending:true});
       await writeTrace(tracePath, 'copy:submit-done', {
         beforeAssistantCount,
       });
