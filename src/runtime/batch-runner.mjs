@@ -13,6 +13,7 @@ export async function runImageBatch({ outputFiles, state, ops, save }) {
       const index = state.downloaded.length;
       if (index >= outputFiles.length) break;
       const hash = await ops.download(image, outputFiles[index]);
+      if(!hash){await save(state);continue;}
       if (state.downloaded.some(item => item.hash === hash)) { await save(state); continue; }
       state.downloaded.push({ path: outputFiles[index], hash, src: image.src });
       await save(state);

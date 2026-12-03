@@ -14,14 +14,14 @@ function readFields(content, parseYaml) {
   return properties;
 }
 
-function renderNote(properties, source) {
+function renderNote(properties, source, root = 'GPT网页批量生图', targetDatabase = root+'/GPT生图.base') {
   return ['---', ...Object.entries(properties).map(([key, value]) => `${JSON.stringify(key)}: ${JSON.stringify(value ?? '')}`), '---', '',
-    '在 [[GPT网页批量生图/GPT生图.base|GPT生图数据库]] 中查看、筛选和编辑各项字段。长提示词可打开对应单元格编辑。', '',
+    '在 [['+targetDatabase+'|图片工作流数据库]] 中查看、筛选和编辑各项字段。长提示词可打开对应单元格编辑。', '',
     `原始来源：[Notion GPT生图](${source})`, '',
-    '这些字段保存业务规则和历史样例，不代表已核验的当前库存或价格。生图会读取这里的最新属性。', ''].join('\n');
+    '这些字段保存业务规则和历史样例，不代表已核验的当前库存或价格。生图会读取这里的最新属性。', ''].join('\n').replaceAll('GPT网页批量生图',root);
 }
 
-function renderDatabase() {
+function renderDatabase(root = 'GPT网页批量生图') {
   const order = ['file.name', ...fields.map(field => `note.${field}`)];
   return [
     'filters:', '  and:', '    - \'file.inFolder("GPT网页批量生图/工作流模板")\'', '    - \'file.ext == "md"\'',
@@ -30,12 +30,15 @@ function renderDatabase() {
     'views:', '  - type: table', '    name: 全部工作流', '    rowHeight: tall', '    order:', ...order.map(key => `      - ${JSON.stringify(key)}`),
     '  - type: table', '    name: 提示词编辑', '    rowHeight: tall', '    order:',
     ...['file.name', 'note.参考文案', 'note.参考图片方向', 'note.禁用词', 'note.文字清晰度'].map(key => `      - ${JSON.stringify(key)}`), '',
-  ].join('\n');
+  ].join('\n').replaceAll('GPT网页批量生图',root);
 }
 
 function applyLiveFields(options, properties) {
   const next = { ...options };
+  if(properties['项目目录'])next.projectRoot=String(properties['项目目录']);
   next.tableSchema = properties['表格结构'] === '深圳资源9列' ? 'shenzhen-resource-9' : undefined;
+  const rows=String(properties['表格数据行数']||'').match(/(\d+)\D+(\d+)/);
+  next.tableMinRows=rows?Number(rows[1]):15;next.tableMaxRows=rows?Number(rows[2]):20;next.omitTableFooter=properties['底部说明']==='不显示'||next.tableSchema==='shenzhen-resource-9';
   next.requireConcreteTableData = properties['数据生成方式'] === '按规则组合具体数据';
   if (Object.prototype.hasOwnProperty.call(properties, '参考图片方向')) next.imageTemplate = String(properties['参考图片方向'] || '');
   const ratio = String(properties['图片比例'] || '').match(/\d+(?:\.\d+)?\s*:\s*\d+/)?.[0];

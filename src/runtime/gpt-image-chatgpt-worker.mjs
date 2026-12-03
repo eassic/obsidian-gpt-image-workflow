@@ -1,3 +1,8 @@
+import {readImagePng} from './image-download.mjs';
+import {fileURLToPath} from 'node:url';
+import {matchesAspect,recognizeImage,assessTableImage} from './image-validation.mjs';
+import {isPersistedConversationUrl,resumeCopyPage} from './conversation-location.mjs';
+import { imageWindow } from './image-window.mjs';
 import { prepareCopySession } from './copy-session-recovery.mjs';
 import { collectCompletedReply } from './batch-collector.mjs';
 import { readComposerState } from './composer-state.mjs';
@@ -739,6 +744,7 @@ async function waitForAssistantTurn(page, beforeAssistantCount, timeoutMs, optio
   let lastHeartbeatAt = 0;
 
   while (Date.now() - startedAt < timeoutMs) {
+    await options.onPoll?.();
     await ensureNoVisibleWorkflowErrors(page, options);
     const currentAssistantCount = await countAssistantTurns(page);
     if (currentAssistantCount > beforeAssistantCount) return;
@@ -813,6 +819,7 @@ async function waitForGenerationIdle(page, timeoutMs, options = {}) {
   let lastHeartbeatAt = 0;
 
   while (Date.now() - startedAt < timeoutMs) {
+    await options.onPoll?.();
     await ensureNoVisibleWorkflowErrors(page, options);
     await page.waitForTimeout(2500);
     const currentText = await readLatestAssistantMessage(page);
@@ -840,6 +847,7 @@ async function waitForLatestAssistantJson(page, timeoutMs = 480000, options = {}
   let lastHeartbeatAt = 0;
 
   while (Date.now() - startedAt < timeoutMs) {
+    await options.onPoll?.();
     await ensureNoVisibleWorkflowErrors(page, options);
     latestText = await readLatestAssistantMessage(page);
     if (looksLikeJsonObject(latestText)) return latestText;
@@ -987,6 +995,7 @@ async function waitForImageGenerationSettled(page, timeoutMs, options = {}) {
   const startedAt = Date.now();
   let lastHeartbeatAt = 0;
   while (Date.now() - startedAt < timeoutMs) {
+    await options.onPoll?.();
     await ensureNoVisibleWorkflowErrors(page, options);
     const busy = await isGenerationBusy(page);
     if (!busy) return;
@@ -1036,6 +1045,7 @@ async function waitForNewGeneratedImages(page, beforeImageSources, expectedCount
   let lastHeartbeatAt = 0;
 
   while (Date.now() - startedAt < timeoutMs) {
+    await options.onPoll?.();
     await ensureNoVisibleWorkflowErrors(page, options);
     await page.waitForTimeout(2500);
     const allImages = await getGeneratedImageSources(page);
@@ -1067,29 +1077,13 @@ async function waitForNewGeneratedImages(page, beforeImageSources, expectedCount
 }
 
 async function downloadImageFromPage(page, imageSource, outputFilePath) {
-  const dataUrl = await page.evaluate(async (src) => {
-    const response = await fetch(src, {signal:AbortSignal.timeout(120000)});
-    if (!response.ok) throw new Error(`图片下载失败: ${response.status}`);
-    let blob = await response.blob();
-    if (blob.type !== 'image/png') {
-      const bitmap = await createImageBitmap(blob);
-      const canvas = document.createElement('canvas'); canvas.width = bitmap.width; canvas.height = bitmap.height;
-      canvas.getContext('2d').drawImage(bitmap, 0, 0); bitmap.close();
-      blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/png'));
-      if (!blob) throw new Error('图片转PNG失败');
-    }
-    return await new Promise((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onerror = () => reject(reader.error);
-      reader.onload = () => resolve(String(reader.result || ''));
-      reader.readAsDataURL(blob);
-    });
-  }, imageSource.src);
+  const download=await page.evaluate(readImagePng,imageSource.src);
+  const dataUrl=download.dataUrl;
   const base64 = String(dataUrl).split(',')[1];
   const png = Buffer.from(base64,'base64');
   if (png.length < 24 || png.readUInt32BE(16)<512 || png.readUInt32BE(20)<512) throw new Error('生成图分辨率不足，未将低清缩略图保存为成品');
   await fs.mkdir(path.dirname(outputFilePath), { recursive: true });
-  await fs.writeFile(outputFilePath, png);
+  await fs.writeFile(outputFilePath, png);return download.method;
 }
 
 function sanitizeDownloadName(value) {
@@ -1389,10 +1383,9 @@ async function runBrowserTask(payload) {
   });
 
   try {
-    if(mode!=='copy'||payload.resumeCopyUrl)session.page = await acquireTaskPage(session.page, payload.taskId, mode !== 'cleanup');
-    if (mode === 'copy' && payload.resumeCopyUrl) {
-      if (!/^https:\/\/chatgpt\.com\/c\//.test(payload.resumeCopyUrl)) throw new Error('恢复链接必须是 ChatGPT 对话');
-      await gotoWithSingleRetry(session.page, payload.resumeCopyUrl);
+    if(mode!=='copy'||payload.resumeCopyUrl||payload.resumeOwnedCopy)session.page = await acquireTaskPage(session.page,payload.taskId,mode==='copy'?isPersistedConversationUrl(payload.resumeCopyUrl):mode!=='cleanup');
+    if (mode === 'copy' && (payload.resumeCopyUrl||payload.resumeOwnedCopy)) {
+      await resumeCopyPage(session.page,payload.resumeCopyUrl,payload.taskId,gotoWithSingleRetry);
       const waitOptions = { tracePath, traceEvent: 'copy:page-error', heartbeatEvent: 'copy:wait-heartbeat' };
       await waitForGenerationIdle(session.page, 480000, waitOptions);
       const copyResponse = await waitForLatestAssistantJson(session.page, 480000, waitOptions);
@@ -1435,7 +1428,8 @@ async function runBrowserTask(payload) {
       await sendComposerMessage(session.page, copyPrompt, {
         tracePrefix: 'copy',onTrace:(event,data)=>writeTrace(tracePath,event,data),
       });
-      if(/^https:\/\/chatgpt\.com\/c\//.test(session.page.url()))emit('progress',{text:'文案请求已进入当前会话，正在核验回复',conversationUrl:session.page.url(),copyPending:true});
+      emit('progress',{text:'文案请求已进入当前会话，正在核验回复',copySubmitted:true,...(isPersistedConversationUrl(session.page.url())?{conversationUrl:session.page.url(),copyPending:true}:{})});
+      let lastCopyUrl='';copyWaitOptions.onPoll=async()=>{const url=session.page.url();if(isPersistedConversationUrl(url)&&url!==lastCopyUrl){lastCopyUrl=url;emit('progress',{text:'文案请求已进入持久会话，正在核验回复',conversationUrl:url,copyPending:true});}};
       await writeTrace(tracePath, 'copy:submit-done', {
         beforeAssistantCount,
       });
@@ -1477,8 +1471,21 @@ async function runBrowserTask(payload) {
       const checkpointPath = path.join(path.dirname(outputFiles[0]), 'batch-state.json');
       let state = await fs.readFile(checkpointPath, 'utf8').then(JSON.parse).catch(error => { if (error.code === 'ENOENT') return {}; throw error; });
       const save = async value => { await fs.writeFile(checkpointPath, JSON.stringify(value, null, 2), 'utf8'); if (value.url) emit('progress', {conversationUrl:value.url,text:'同一会话已下载 '+value.downloaded.length+'/'+outputFiles.length+' 张'}); };
+      const submitWindow=async done=>{
+        const window=imageWindow(payload,done);
+        if(!state.window||state.window.start!==done||state.window.confirmed)state.window={start:done,referencesAttached:false};
+        await save(state);
+        if(!state.window.referencesAttached){
+          await attachInputFiles(session.page,window.referenceFiles.map(value=>({type:'local_path',value})),{inputKind:'image',tracePath});
+          state.window.referencesAttached=true;await save(state);
+        }
+        await writeTrace(tracePath,'batch:window-plan',{numbers:window.tasks.map(t=>t.number),references:window.referenceFiles,count:window.tasks.length});
+        const prompt=buildImageGenerationSubmissionPrompt({prompt:window.prompt,imageCount:window.tasks.length,attachedReferenceImageCount:window.referenceFiles.length,attachedPromptFileCount:0,referenceRoleMode:payload.referenceRoleMode});
+        await sendComposerMessage(session.page,prompt,{tracePrefix:'batch-window',onTrace:(event,data)=>writeTrace(tracePath,event,data)});
+        state.window.confirmed=true;await save(state);
+      };
       const result = await runImageBatch({ outputFiles, state, save, ops: {
-        requireSingleReply: true,
+        requireSingleReply: false,
         open: async value => {
           const existing = value.url || payload.conversationUrl;
           if (existing) { if (!/^https:\/\/chatgpt\.com\/c\/[a-f0-9-]{36}$/i.test(existing)) throw new Error('无效会话链接'); if (session.page.url() !== existing) await gotoWithSingleRetry(session.page, existing);  await waitForComposer(session.page); await session.page.evaluate(name=>window.name=name,'gpt-web-batch-images:'+payload.taskId); }
@@ -1486,28 +1493,32 @@ async function runBrowserTask(payload) {
         },
         url: async () => session.page.url(),
         submitInitial: async () => {
-          if (!state.referencesAttached && !payload.referencesAlreadyInConversation) await attachInputFiles(session.page, (payload.referenceFiles || []).map(value=>({type:'local_path',value})), {inputKind:'image',tracePath});
-          state.referencesAttached = true;
-          state.seen = [...new Set([...(state.seen || []), ...(await getGeneratedImageSources(session.page)).map(image=>image.src)])];
-          await writeTrace(tracePath,'batch:references-confirmed',{count:(payload.referenceFiles||[]).length,alreadyInConversation:Boolean(payload.referencesAlreadyInConversation)});
-          state.submissionStarted = true; state.url = session.page.url(); await save(state);
-          const prompt = buildImageGenerationSubmissionPrompt({prompt:payload.imagePrompt,imageCount:outputFiles.length,attachedReferenceImageCount:(payload.referenceFiles||[]).length,attachedPromptFileCount:0,referenceRoleMode:payload.referenceRoleMode});
-          await sendComposerMessage(session.page, prompt, {tracePrefix:'batch',onTrace:(event,data)=>writeTrace(tracePath,event,data)});
+          state.seen=[...new Set([...(state.seen||[]),...(await getGeneratedImageSources(session.page)).map(image=>image.src)])];
+          state.submissionStarted=true;state.url=session.page.url();await save(state);await submitWindow(0);
         },
         collect: async remaining => collectCompletedReply({
           timeoutMs:Math.max(420000,remaining*120000),seen:state.seen || [],
           readState:async()=>{await ensureNoVisibleWorkflowErrors(session.page);return session.page.evaluate(readComposerState);},
-          readImages:()=>getGeneratedImageSources(session.page),wait:ms=>session.page.waitForTimeout(ms),
+          readImages:async()=>(await getGeneratedImageSources(session.page)).filter(i=>matchesAspect(i,payload.aspectRatio)),wait:ms=>session.page.waitForTimeout(ms),
           onProgress:async(response,fresh,waitedMs)=>{
-            const detected=state.downloaded.length+fresh.length;
+            const detected=Math.min(outputFiles.length,state.downloaded.length+fresh.length);
             emit('progress',{text:'正在等待本次回复，已检测 '+detected+'/'+outputFiles.length+' 张'+(response.status==='generating'?'（仍在生成）':''),conversationUrl:state.url});
             await writeTrace(tracePath,'batch:generation-heartbeat',{detected,expected:outputFiles.length,status:response.status,responseComplete:response.responseComplete,waitedMs});
           }
         }),
-        download: async (image, target) => { await downloadImageFromPage(session.page,image,target); return createHash('sha256').update(await fs.readFile(target)).digest('hex'); },
+        download: async (image,target)=>{
+          await downloadImageFromPage(session.page,image,target);
+          if(payload.tableSchema==='shenzhen-resource-9'){
+            const index=outputFiles.indexOf(target);emit('progress',{text:'正在核验第 '+(index+1)+' 张：单表、标题、行数与独立行业数据'});
+            const ocr=await recognizeImage(target,path.join(path.dirname(fileURLToPath(import.meta.url)),'recognize-image.ps1'));
+            const validation=assessTableImage(ocr,payload.imageTasks[index],payload);await fs.writeFile(path.join(path.dirname(target),'validation-'+Date.now()+'.json'),JSON.stringify({target,validation,ocr},null,2),'utf8');
+            if(!validation.valid){await fs.rename(target,path.join(path.dirname(target),'rejected-'+Date.now()+'.png'));emit('progress',{text:'已排除不合格候选图：'+validation.reasons.join('；')});return null;}
+          }
+          return createHash('sha256').update(await fs.readFile(target)).digest('hex');
+        },
         continue: async (done,total) => {
           emit('progress',{text:'同一会话已保存 '+done+'/'+total+' 张，正在补齐剩余图片'});
-          await sendComposerMessage(session.page, '已成功下载前 '+done+' 张。请继续使用图像生成工具生成第 '+(done+1)+' 至第 '+total+' 张，共 '+(total-done)+' 个独立图片文件。不要重复已生成图片，按原要求保持每张不同的背景设计。以下是完整编号要求，请只执行尚未完成的编号：\n'+payload.imagePrompt, {tracePrefix:'batch-continue',onTrace:(event,data)=>writeTrace(tracePath,event,data)});
+          await submitWindow(done);
         }
       }});
       emit('result', {...result,downloadMethod:'same-conversation-batch',tracePath}); return;

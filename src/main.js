@@ -3,18 +3,23 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
 const { randomUUID, createHash } = require('node:crypto');
-const { defaults, normalizeOptions, buildCopyPrompt, parseCopyItems, buildImagePrompt, stripPngMetadata, scheduleDue, resolveOutputFolder, taskFolderName, imageFileStem } = require('./workflow');
+const { defaults, normalizeOptions, buildCopyPrompt, parseCopyItems, stripPngMetadata, scheduleDue, resolveOutputFolder, taskFolderName, imageFileStem } = require('./workflow');
 const { selectReferences } = require('./reference-selection');
-const {TEXT_VIEW,textDatabasePath}=require('./text-workflow');
+const {remapReferences}=require('./workflow-references');
+const {createImageTasks,planImageRounds}=require('./image-batch-plan');
+const {projectLayout}=require('./project-layout');
+const {TEXT_VIEW}=require('./text-workflow');
 const {TextView}=require('./text-view');
 const VIEW = 'gpt-web-batch-images';
-const { fields: databaseFields, databasePath, readFields, renderNote, renderDatabase, applyLiveFields } = require('./database');
+const {fold,createDashboard,renderSharedQueue,finishDashboard}=require('./dashboard');
+const { fields: databaseFields, readFields, renderNote, renderDatabase, applyLiveFields } = require('./database');
 
 module.exports = class GptWebBatchImages extends Plugin {
   async onload() {
     this.state = { options: { ...defaults }, templates: [], schedules: [], queue: [],
       chromePath: 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe', ...await this.loadData() };
     delete this.state.nodePath;
+    this.detectWorkRoot();
     this.state.options = normalizeOptions(this.state.options);
     this.state.preferredOutputFolder ??= this.state.options.outputFolder;
     if (this.state.selectedTemplateId === undefined) this.state.selectedTemplateId = this.state.templates.find(template =>
@@ -45,18 +50,16 @@ module.exports = class GptWebBatchImages extends Plugin {
     }
     await this.ensureDatabase();
     await this.ensureTextSupport();
+    await this.syncWorkflowReferences();
     this.registerEvent(this.app.vault.on('rename',async(file,oldPath)=>{
-      const selected=this.state.textOptions.workflowPath;
-      if(selected===oldPath||selected.startsWith(oldPath+'/')){
-        this.state.textOptions.workflowPath=file.path+selected.slice(oldPath.length);
-        await this.persist();this.refresh();
-      }
+      remapReferences(this.state,oldPath,file.path,this.root());this.detectWorkRoot();await this.syncWorkflowReferences();this.refresh();
     }));
     this.registerInterval(window.setInterval(() => this.tick().catch(error => new Notice(error.message)), 15000));
   }
   onunload() { this.stopped = true; this.child?.kill(); }
   async persist() { await this.saveData(this.state); }
   refresh() { for(const type of [VIEW,TEXT_VIEW])this.app.workspace.getLeavesOfType(type).forEach(leaf => { if (typeof leaf.view.render === 'function') leaf.view.render(); }); }
+  refreshQueue() { for(const type of [VIEW,TEXT_VIEW])for(const leaf of this.app.workspace.getLeavesOfType(type)){const el=leaf.view.contentEl?.querySelector('.gpt-queue-card');if(el){el.empty();el.createEl('h3',{text:'共享队列'});renderSharedQueue(leaf.view,el);}} }
   async open(mode = 'image') {
     this.state.panelMode=mode;
     let leaf = this.app.workspace.getLeavesOfType(VIEW)[0];
@@ -67,8 +70,13 @@ module.exports = class GptWebBatchImages extends Plugin {
     this.app.workspace.revealLeaf(leaf);
   }
   async openText() { await this.ensureTextSupport();await this.open('text'); }
-  async openTextDatabase() {await this.ensureTextSupport();await this.app.workspace.getLeaf('tab').openFile(this.app.vault.getAbstractFileByPath(textDatabasePath));}
+  async openTextDatabase() {await this.ensureTextSupport();await this.app.workspace.getLeaf('tab').openFile(this.app.vault.getAbstractFileByPath(this.copyDatabasePath()));}
   root() { return this.app.vault.adapter.getBasePath(); }
+  workRoot(){return this.state.projectRoot||this.state.workRoot||'GPT网页批量生图';}
+  projectStorage(root){return projectLayout(root||this.state.projectRoot);}
+  detectWorkRoot(){if(this.state.projectLayoutEnabled){this.state.workRoot=this.state.projectRoot;return;}const files=this.app.vault.getFiles();const image=files.filter(f=>f.name==='GPT网页版批量生图.base');const text=files.filter(f=>f.name==='GPT网页版批量文案生成.base');const next=image.length===1?image[0].parent.path:text.length===1?text[0].parent.path:this.workRoot();const previous=this.workRoot();if(next!==previous)remapReferences(this.state,previous,next,this.root());this.state.workRoot=next;if(image.length===1)this.state.imageDatabasePath=image[0].path;if(text.length===1)this.state.textDatabasePath=text[0].path;}
+  imageDatabasePath(){return this.state.imageDatabasePath||this.workRoot()+'/GPT生图.base';}
+  copyDatabasePath(){return this.state.textDatabasePath||this.workRoot()+'/GPT网页版批量文案生成.base';}
   async pickOutputFolder() {
     const { dialog, getCurrentWindow } = require('@electron/remote');
     const result = await dialog.showOpenDialog(getCurrentWindow(), {
@@ -79,16 +87,18 @@ module.exports = class GptWebBatchImages extends Plugin {
     if (result.canceled || !result.filePaths[0]) return;
     this.state.options.outputFolder = result.filePaths[0];
     this.state.preferredOutputFolder = result.filePaths[0];
+    if(this.state.projectLayoutEnabled){this.state.projectOutputFolders||={};this.state.projectOutputFolders[this.state.options.projectRoot||this.state.projectRoot]=result.filePaths[0];}
     await this.persist(); this.refresh();
   }
   async openDatabase() {
     await this.ensureDatabase();
-    const file = this.app.vault.getAbstractFileByPath(databasePath);
+    const options=await this.liveOptions(this.state.options);const target=this.state.projectLayoutEnabled?this.projectStorage(options.projectRoot).imageDatabase:this.imageDatabasePath();
+    const file = this.app.vault.getAbstractFileByPath(target);
     await this.app.workspace.getLeaf('tab').openFile(file);
   }
   async ensureDatabase() {
-    const folder = 'GPT网页批量生图/工作流模板';
-    for (const dir of ['GPT网页批量生图', folder]) if (!this.app.vault.getAbstractFileByPath(dir)) await this.app.vault.createFolder(dir);
+    const folder = this.state.projectLayoutEnabled?this.projectStorage().imageWorkflows:this.workRoot()+'/工作流模板';
+    for (const dir of [this.workRoot(), folder]) if (!this.app.vault.getAbstractFileByPath(dir)) await this.app.vault.createFolder(dir);
     if (!this.state.databaseVersion) {
       const backup = path.join(this.pluginDir(), 'migration-backups', new Date().toISOString().replace(/[:.]/g, '-'));
       for (const file of this.app.vault.getMarkdownFiles().filter(file => file.parent?.path === folder)) {
@@ -96,11 +106,11 @@ module.exports = class GptWebBatchImages extends Plugin {
         const properties = readFields(content, parseYaml);
         await fs.mkdir(backup, { recursive: true });
         await fs.writeFile(path.join(backup, file.name), content, 'utf8');
-        await this.app.vault.modify(file, renderNote(properties, 'https://www.notion.so'));
+        await this.app.vault.modify(file, renderNote(properties, 'https://www.notion.so',this.workRoot(),this.imageDatabasePath()));
       }
       this.state.databaseVersion = 1; await this.persist();
     }
-    if (!this.app.vault.getAbstractFileByPath(databasePath)) await this.app.vault.create(databasePath, renderDatabase());
+    if (!this.app.vault.getAbstractFileByPath(this.imageDatabasePath())) await this.app.vault.create(this.imageDatabasePath(), renderDatabase(this.workRoot()));
   }
   async liveOptions(raw) {
     let options = normalizeOptions(raw);
@@ -108,9 +118,9 @@ module.exports = class GptWebBatchImages extends Plugin {
     const resolvedPaths = [];
     for (const notePath of options.notePaths) {
       let file = this.app.vault.getAbstractFileByPath(notePath);
-      if (!(file instanceof TFile) && notePath.startsWith('GPT网页批量生图/')) {
+      if (!(file instanceof TFile)) {
         const name = notePath.split('/').pop();
-        const matches = this.app.vault.getMarkdownFiles().filter(candidate => candidate.path.startsWith('GPT网页批量生图/') && candidate.name === name);
+        const matches = this.app.vault.getMarkdownFiles().filter(candidate => candidate.name === name);
         if (matches.length === 1) file = matches[0];
       }
       if (!(file instanceof TFile)) throw new Error(`笔记不存在或存在多个同名候选：${notePath}`);
@@ -122,14 +132,14 @@ module.exports = class GptWebBatchImages extends Plugin {
       }
     }
     options.notePaths = resolvedPaths;
-    if (workflowProperties.length === 1) options = applyLiveFields(options, workflowProperties[0]);
+    if (workflowProperties.length === 1) {options=applyLiveFields(options,workflowProperties[0]);if(this.state.projectLayoutEnabled&&options.projectRoot!==raw.projectRoot)options.outputFolder=this.state.projectOutputFolders?.[options.projectRoot]||this.projectStorage(options.projectRoot).imageResults;}
     return options;
   }
   async selectTemplate(id) {
     const template = this.state.templates.find(template => template.id === id);
     if (!template) throw new Error('工作流模板不存在');
     const options = await this.liveOptions(structuredClone(template.options));
-    options.outputFolder = this.state.preferredOutputFolder || this.state.options.outputFolder;
+    options.outputFolder = this.state.projectLayoutEnabled?(this.state.projectOutputFolders?.[options.projectRoot]||this.projectStorage(options.projectRoot).imageResults):(this.state.preferredOutputFolder||this.state.options.outputFolder);
     this.state.options = options;
     this.state.selectedTemplateId = id;
     await this.persist();
@@ -156,7 +166,7 @@ module.exports = class GptWebBatchImages extends Plugin {
     for (const row of data.rows) {
       const notePath = `${folder}/${row[0]}.md`;
       if (!this.app.vault.getAbstractFileByPath(notePath)) {
-        const content = renderNote(Object.fromEntries(databaseFields.map((field, index) => [field, row[index + 1] || ''])), data.source);
+        const content = renderNote(Object.fromEntries(databaseFields.map((field, index) => [field, row[index + 1] || ''])), data.source,this.workRoot(),this.imageDatabasePath());
         await this.app.vault.create(notePath, content);
       }
       const id = `notion-${row[0]}`;
@@ -255,7 +265,7 @@ module.exports = class GptWebBatchImages extends Plugin {
             debugPort: 9333, profileDir: this.profile(), enforceDedicatedHiddenBrowser: false },
           tracePath: path.join(taskFolder, `${mode}-trace.jsonl`), outputFiles: [], ...extra,
         } });
-        if (message.type === 'progress') { if(message.copyPending){if(job.kind==='text')job.pendingCopyUrl=message.conversationUrl;else job.resumeCopyUrl=message.conversationUrl;void this.persist();} const key = message.text || message.phase; if (key && key !== lastProgress) { lastProgress = key; armTimeout(); } if (message.conversationUrl) job.conversationUrls = [...new Set([...(job.conversationUrls || []),message.conversationUrl])]; job.phase = (mode === 'image' && !extra.batchMode ? '第 ' + ((job.imageStageIndex || 0) + 1) + '/' + job.options.count + ' 张 · ' : '') + (message.text || message.phase); this.refresh(); }
+        if (message.type === 'progress') { if(message.copySubmitted){job.copySubmissionPending=true;void this.persist();} if(message.copyPending){if(job.kind==='text')job.pendingCopyUrl=message.conversationUrl;else job.resumeCopyUrl=message.conversationUrl;void this.persist();} const key = message.text || message.phase; if (key && key !== lastProgress) { lastProgress = key; armTimeout(); } if (message.conversationUrl) job.conversationUrls = [...new Set([...(job.conversationUrls || []),message.conversationUrl])]; job.phase = (mode === 'image' && !extra.batchMode ? '第 ' + ((job.imageStageIndex || 0) + 1) + '/' + job.options.count + ' 张 · ' : '') + (message.text || message.phase); this.refreshQueue(); }
         if (message.type === 'error') finish(new Error(message.error));
         if (message.type === 'result') finish(null, message);
       });
@@ -271,7 +281,8 @@ module.exports = class GptWebBatchImages extends Plugin {
       if(job.kind==='text'){await this.runTextJob(job);new Notice(job.phase);return;}
       const imageFolder = resolveOutputFolder(this.root(), job.options.outputFolder);
       await fs.mkdir(imageFolder, { recursive: true });
-      const parent = path.join(this.root(), "GPT网页批量生图");
+      const storage=this.state.projectLayoutEnabled||job.options.projectRoot?this.projectStorage(job.options.projectRoot):null;
+      const parent = path.join(this.root(), storage?storage.imageTasks:this.workRoot());
       await fs.mkdir(parent, { recursive: true });
       let absolute;
       if (job.taskStorageVersion === 2 && job.outputPath) absolute = resolveOutputFolder(this.root(), job.outputPath);
@@ -292,15 +303,19 @@ module.exports = class GptWebBatchImages extends Plugin {
       job.phase = job.resumeCopyUrl ? '读取已完成的文案回复' : '生成文案与图片提示词'; this.refresh();
       const copy = (job.copyComplete || job.resumeImageUrl)
         ? { copyResponse: await fs.readFile(path.join(absolute, 'copy-response.txt'), 'utf8') }
-        : await this.runWorker(job, 'copy', { copyPrompt, resumeCopyUrl: job.resumeCopyUrl, referenceFiles: job.options.countMode === 'source-minus-template' ? job.references : [] }, absolute);
+        : await this.runWorker(job, 'copy', { copyPrompt, resumeCopyUrl: job.resumeCopyUrl, resumeOwnedCopy:job.copySubmissionPending, referenceFiles: job.options.countMode === 'source-minus-template' ? job.references : [] }, absolute);
       if (job.removed) throw new Error('任务已从队列移除');
       await fs.writeFile(path.join(absolute, 'copy-response.txt'), copy.copyResponse, 'utf8');
-      job.copyComplete = true;
+      job.copyComplete = true;delete job.copySubmissionPending;
       job.copyReferencesUploaded ??= job.options.countMode === 'source-minus-template';
       if (copy.conversationUrl) { job.copyConversationUrl = copy.conversationUrl; job.conversationUrls = [...new Set([...(job.conversationUrls || []), copy.conversationUrl])]; }
       await this.persist();
       const items = parseCopyItems(copy.copyResponse, job.options.count, job.options);
-      const imagePrompt = buildImagePrompt(job.options, items, job.references.length);
+      const imageTasks=createImageTasks(job.options,items,job.references);
+      const rounds=planImageRounds(imageTasks);
+      for(const round of rounds)await fs.writeFile(path.join(absolute,'image-round-'+String(round.round).padStart(2,'0')+'-prompt.txt'),'请使用图像生成工具生成 '+round.tasks.length+' 个独立PNG图片文件，每次1张，分'+round.tasks.length+'次生成。\n\n'+round.prompt,'utf8');
+      await fs.writeFile(path.join(absolute,'generation-plan.json'),JSON.stringify({maxPerRound:5,total:items.length,rounds:rounds.map(r=>({round:r.round,images:r.tasks.map(t=>t.number),referenceFiles:r.referenceFiles,promptFile:'image-round-'+String(r.round).padStart(2,'0')+'-prompt.txt'}))},null,2),'utf8');
+      const imagePrompt=rounds.map(r=>'第'+r.round+'轮（'+r.tasks.length+'张）\n'+r.prompt).join('\n\n');
       await fs.writeFile(path.join(absolute, 'image-prompt.txt'), imagePrompt, 'utf8');
       job.phase = '文案已读取，正在提交图片生成'; await this.persist(); this.refresh();
       const outputs = items.map((_, index) => path.join(absolute, `image-${index + 1}.png`));
@@ -308,7 +323,7 @@ module.exports = class GptWebBatchImages extends Plugin {
       const pending = items.map((_,index)=>index).filter(index=>!job.imagePaths[index]);
       if (pending.length) {
         const pendingPrompt = imagePrompt;
-        const result = await this.runWorker(job, 'image', { batchMode:true, imagePrompt:pendingPrompt, outputFiles:outputs, referenceFiles:job.references, conversationUrl:job.copyConversationUrl, referencesAlreadyInConversation:job.copyReferencesUploaded }, absolute);
+        const result = await this.runWorker(job, 'image', { batchMode:true, imageTasks, aspectRatio:job.options.aspectRatio,tableSchema:job.options.tableSchema,tableMinRows:job.options.tableMinRows,tableMaxRows:job.options.tableMaxRows, imagePrompt:pendingPrompt, outputFiles:outputs, referenceFiles:job.references, conversationUrl:job.copyConversationUrl, referencesAlreadyInConversation:job.copyReferencesUploaded }, absolute);
         if (result.conversationUrl) job.conversationUrls = [...new Set([...(job.conversationUrls || []),result.conversationUrl])];
         if (result.outputFilePaths?.length !== items.length) throw new Error('下载数量不符，保留会话以便继续');
         await this.persist();
@@ -332,12 +347,14 @@ module.exports = class GptWebBatchImages extends Plugin {
         await fs.unlink(outputs[index]);
         await this.persist(); this.refresh();
       }
-      const report = [`# ${job.title}`, `项目 ID：${job.options.projectId || '未指定'}`, `来源笔记：${job.options.notePaths.map(p => `[[${p}]]`).join('、') || '无'}`,
+      let report = [`# ${job.title}`, `项目 ID：${job.options.projectId || '未指定'}`, `来源笔记：${job.options.notePaths.map(p => `[[${p}]]`).join('、') || '无'}`,
         ...items.map((item, index) => `## ${item.title || `图片 ${index + 1}`}\n\n${item.exactText}\n\n${item.imagePrompt}\n\n![图片 ${index + 1}](${require('node:url').pathToFileURL(job.imagePaths[index]).href})`),
         '## 本次图片提示词', '```text', imagePrompt, '```'].join('\n\n');
+      if(storage)report=require('./text-workflow').frontmatter({'所属项目':storage.name,'项目目录':storage.root,'资产形式':'笔记','资产角色':'任务记录','状态':'已完成','生成数量':items.length})+report;
       if (job.removed) throw new Error('任务已从队列移除');
       if (inVault) { const reportPath = normalizePath(`${relative}/结果.md`); const existing = this.app.vault.getAbstractFileByPath?.(reportPath); if (existing) await this.app.vault.modify(existing, report); else await this.app.vault.create(reportPath, report); }
       else await fs.writeFile(path.join(absolute, '结果.md'), report, 'utf8');
+      await this.saveImageAssetIndexes(job);
       if (job.options.deleteChatsAfterDownload && job.conversationUrls?.length) { try { await this.cleanupTaskConversations(job); } catch(error) { job.cleanupError = error.message; } }
       job.status = 'succeeded'; job.phase = `已保存 ${outputs.length} 张图片`; new Notice(`${job.title}：生成完成`);
     } catch (error) {
@@ -411,7 +428,7 @@ module.exports = class GptWebBatchImages extends Plugin {
   }
 };
 
-Object.assign(module.exports.prototype,require('./text-service'));
+Object.assign(module.exports.prototype,require('./text-service'),require('./reference-service'),require('./project-assets'));
 
 class ImageView extends ItemView {
   constructor(leaf, plugin) { super(leaf); this.plugin = plugin; }
@@ -427,46 +444,46 @@ class ImageView extends ItemView {
   async openFile(file){return TextView.prototype.openFile.call(this,file);}
   render() {
     const el=this.contentEl;el.empty();el.addClass('gpt-web-images');
-    el.createEl('h2',{text:'GPT网页批量生成'});
-    const nav=el.createDiv({cls:'gpt-web-actions'});
+    const header=el.createDiv({cls:'gpt-generator-header'});header.createEl('h2',{text:'GPT网页批量生成'});
+    const nav=header.createDiv({cls:'gpt-web-actions'});
     for(const [mode,label]of [['image','图片生成'],['text','文案生成']]){
       const b=this.action(nav,label,async()=>{this.plugin.state.panelMode=mode;await this.plugin.persist();this.render();});
       b.setAttribute('aria-pressed',String((this.plugin.state.panelMode||'image')===mode));
     }
-    const body=el.createDiv();
+    const body=el.createDiv({cls:'gpt-generator-body'});
     if(this.plugin.state.panelMode==='text')TextView.prototype.render.call(this,body);
     else this.renderImage(body);
   }
   renderImage(container = this.contentEl) {
-    const el = container; el.empty(); el.addClass('gpt-web-images');
+    const ui=createDashboard(container);let el=ui.task;
     const plugin = this.plugin, state = plugin.state, options = state.options;
-    el.createEl('h2', { text: 'GPT网页批量生图' });
-    el.createEl('p', { text: '选择笔记 → 生成文案与提示词 → ChatGPT 网页生图 → 保存到所选输出目录。网页模型由 ChatGPT 决定，参数作为提示词偏好。' });
     const actions = el.createDiv({ cls: 'gpt-web-actions' });
     this.action(actions, '打开 GPT生图数据库表格', () => plugin.openDatabase());
     this.action(actions, '检查运行环境', async () => new Notice(await plugin.checkRuntime()));
     this.action(actions, '打开 ChatGPT / 首次登录', () => plugin.login());
     this.action(actions, '打开输出目录', () => require('electron').shell.openPath(resolveOutputFolder(plugin.root(), normalizeOptions(options).outputFolder)));
 
-    const templateRow = el.createDiv({ cls: 'gpt-web-actions' });
+    if(options.projectRoot)el.createEl('small',{text:'所属项目：'+options.projectRoot.split('/').pop()});
+    const templateRow = el.createDiv({ cls: 'gpt-web-actions gpt-template-row' });
     const templates = templateRow.createEl('select'); templates.createEl('option', { text: '选择工作流模板', value: '' });
-    state.templates.forEach(template => templates.createEl('option', { text: template.name, value: template.id }));
+    const templateGroups=new Map();state.templates.forEach(template=>{const project=template.options.projectRoot?.split('/').pop()||'未指定项目';let group=templateGroups.get(project);if(!group){group=templates.createEl('optgroup');group.setAttribute('label',project);templateGroups.set(project,group);}group.createEl('option',{text:template.name,value:template.id});});
     templates.value = state.selectedTemplateId || '';
     templates.onchange = async () => {
       if (!templates.value) return;
       try { await plugin.selectTemplate(templates.value); this.render(); }
       catch (error) { templates.value = state.selectedTemplateId || ''; new Notice(`模板加载失败：${error.message}`, 10000); }
     };
-    const name = templateRow.createEl('input', { placeholder: '模板名称' });
-    this.action(templateRow, '保存模板', async () => {
+    const manage=fold(el,'保存或管理模板');
+    const name = manage.createEl('input', { placeholder: '模板名称' });
+    this.action(manage, '保存模板', async () => {
       if (!name.value.trim()) throw new Error('请输入模板名称');
       const saved = normalizeOptions({ ...options, referencePaths: [] });
       const existing = state.templates.find(t => t.name === name.value.trim());
       if (existing) existing.options = saved; else state.templates.push({ id: randomUUID(), name: name.value.trim(), options: saved });
       await plugin.persist(); this.render();
     });
-    this.action(templateRow, '删除所选模板', async () => { state.templates = state.templates.filter(t => t.id !== templates.value); await plugin.persist(); this.render(); });
-    el.createEl('small', { text: '模板保留笔记路径、参考图文件夹、参数和提示词；临时上传的参考图不写入模板。选择单个工作流时，图片方向、比例及其中指定的分辨率以数据库最新字段为准。' });
+    this.action(manage, '删除所选模板', async () => { state.templates = state.templates.filter(t => t.id !== templates.value); await plugin.persist(); this.render(); });
+    manage.createEl('small', { text: '模板保留笔记、参数和参考图目录；单个工作流的最新数据库字段优先。' });
 
     const field = (label, key, choices) => {
       const setting = new Setting(el).setName(label);
@@ -474,12 +491,12 @@ class ImageView extends ItemView {
         choices.forEach(([value, text]) => control.addOption(value, text));
         control.setValue(String(options[key])).onChange(async value => { options[key] = key === 'count' ? Number(value) : value; await plugin.persist(); });
       });
-      else setting.addText(control => control.setValue(String(options[key] || '')).onChange(async value => { options[key] = value; if (key === 'outputFolder') state.preferredOutputFolder = value; await plugin.persist(); }));
+      else setting.addText(control => control.setValue(String(options[key] || '')).onChange(async value => { options[key] = value; if(key==='outputFolder'){state.preferredOutputFolder=value;if(state.projectLayoutEnabled){state.projectOutputFolders||={};state.projectOutputFolders[options.projectRoot||state.projectRoot]=value;}} await plugin.persist(); }));
     };
-    field('资产标题（可选）', 'title'); field('项目 ID（可选）', 'projectId');
+    el=fold(ui.task,'项目与资产信息（可选）');field('资产标题', 'title'); field('项目 ID', 'projectId');el=ui.task;
     const request = el.createEl('textarea', { placeholder: '输入本次任务要求，例如：按所选笔记生成 3 组小红书表格图文' });
     request.value = options.prompt; request.onchange = async () => { options.prompt = request.value; await plugin.persist(); };
-    el.createEl('h3', { text: `知识库笔记（已选 ${options.notePaths.length} 篇）` });
+    el=fold(ui.task,`知识库笔记 · 已选 ${options.notePaths.length} 篇`);
     el.createEl('small', { text: '选中笔记的原文和属性会随本次任务发送给 ChatGPT，作为文案和生图提示词的依据。选择工作流模板会自动选中其规则笔记，通常无需另选；额外笔记用于补充数据或规则。' });
     const filter = el.createEl('input', { placeholder: '搜索笔记或文件夹路径' });
     const notes = el.createDiv({ cls: 'gpt-web-note-list' });
@@ -499,7 +516,8 @@ class ImageView extends ItemView {
     this.action(selection, '清空笔记', async () => { options.notePaths = []; await plugin.persist(); this.render(); });
     el.createEl('small', { text: options.notePaths.join('；') || '未选择笔记' });
 
-    field('生成方式', 'generationMode', [['text-to-image', '文生图'], ['reference-guided', '参考图引导'], ['image-to-image', '图生图']]);
+    el=ui.settings;field('生成方式', 'generationMode', [['text-to-image', '文生图'], ['reference-guided', '参考图引导'], ['image-to-image', '图生图']]);
+    el=fold(ui.task,'参考图 · '+(options.referenceInputMode==='folder'?'文件夹轮换':options.referencePaths.length+' 张已上传'));
     field('参考图来源', 'referenceInputMode', [['upload', '上传参考图'], ['folder', '参考图文件夹']]);
     field('参考图用途', 'referenceRoleMode', [['per-image', '逐张参考图'], ['template-and-style-source', '首张模板 + 其余风格来源']]);
     const uploads = el.createEl('input', { type: 'file' }); uploads.accept = 'image/png,image/jpeg,image/webp'; uploads.multiple = true;
@@ -513,19 +531,20 @@ class ImageView extends ItemView {
     const lastSelection = state.lastReferenceSelection;
     if (lastSelection) el.createEl('small', { text: '上次参考图：第 ' + lastSelection.indices.join('、') + ' 张（共 ' + lastSelection.total + ' 张）；下次从第 ' + (lastSelection.next + 1 + Number(lastSelection.pinned)) + ' 张开始。入队即记录，失败不自动重发；用完循环。' });
     this.action(el, '清空参考图/文件夹', async () => { options.referencePaths = []; options.referenceFolder = ''; await plugin.persist(); this.render(); });
-    field('模型偏好', 'model', [['gpt-image-2', 'gpt-image-2'], ['auto', 'ChatGPT 自动']]);
-    field('图片比例', 'aspectRatio', ['3:4', '4:3', '9:16', '16:9', '1:1', '2.35:1', 'auto'].map(v => [v, v]));
+    const advanced=fold(ui.settings,'高级设置与提示词');el=advanced;field('模型偏好', 'model', [['gpt-image-2', 'gpt-image-2'], ['auto', 'ChatGPT 自动']]);
+    el=ui.settings;field('图片比例', 'aspectRatio', ['3:4', '4:3', '9:16', '16:9', '1:1', '2.35:1', 'auto'].map(v => [v, v]));
     field('图片尺寸偏好', 'size', [['', '自动（按比例）'], ['1024x1024', '1024 × 1024'], ['1024x1536', '1024 × 1536'], ['1536x1024', '1536 × 1024']]);
     field('质量偏好', 'quality', ['auto', 'low', 'medium', 'high'].map(v => [v, v]));
     field('批量图文组数', 'count', Array.from({ length: 10 }, (_, i) => [String(i + 1), `${i + 1} 组 / ${i + 1} 张独立图片`]));
     field('生成数量规则', 'countMode', [['fixed', '使用上面指定的组数'], ['source-minus-template', '参考图张数减 1（首张为模板）']]);
+    el.createEl('small',{text:'脚本每轮最多5张；10张自动分两轮，同一会话执行。'});
     field('成品图片输出目录（支持任意本地文件夹）', 'outputFolder');
     this.action(el, '选择输出文件夹…', () => plugin.pickOutputFolder());
-    el.createEl('small', { text: '可选择任意盘符或共享目录；手动填写相对路径时，以当前仓库为起点。成品 PNG 直接保存到所选目录根部，不建子文件夹；提示词、文案、结果和日志仅保存在仓库内 GPT网页批量生图下的独立任务文件夹。' });
+    el.createEl('small',{text:'PNG直接存到所选目录；任务资料仅留在仓库。'});
     new Setting(el).setName('下载核验成功后删除本任务 GPT 会话').setDesc('全部图片已保存且数量、格式和去重校验通过后才删除；失败时保留会话。不删除其他聊天。').addToggle(toggle => toggle.setValue(options.deleteChatsAfterDownload).onChange(async value => { options.deleteChatsAfterDownload = value; await plugin.persist(); }));
     new Setting(el).setName('下载后清理 PNG 文字/EXIF 元数据').setDesc('不修改图片像素，不移除可见水印。').addToggle(toggle => toggle.setValue(options.stripMetadata).onChange(async value => { options.stripMetadata = value; await plugin.persist(); }));
 
-    const details = el.createEl('details'); details.createEl('summary', { text: '提示词模板与预览' });
+    const details = advanced.createEl('details'); details.createEl('summary', { text: '提示词模板与预览' });
     for (const [key, label] of [['copyTemplate', '文案生成提示词（留空使用默认）'], ['imageTemplate', '图片生成提示词（留空使用默认）']]) {
       details.createEl('p', { text: label }); const area = details.createEl('textarea'); area.value = options[key];
       area.onchange = async () => { options[key] = area.value; await plugin.persist(); };
@@ -533,10 +552,10 @@ class ImageView extends ItemView {
     const preview = details.createEl('textarea'); preview.readOnly = true; preview.placeholder = '点击预览，查看将发送给 ChatGPT 的文案提示词及所选原文。图片提示词在文案生成后保存。';
     this.action(details, '预览文案提示词', async () => { preview.value = await plugin.preview(); });
     this.action(details, '复制预览提示词', async () => { const text = await plugin.preview(); preview.value = text; await navigator.clipboard.writeText(text); new Notice('已复制提示词'); });
-    el.createEl('p', { text: '加入队列会把本次选中的笔记原文、任务要求和参考图发送给 ChatGPT；队列按顺序执行。' });
-    this.action(el, '加入 ChatGPT 网页生图队列', () => plugin.enqueue(options));
+    const submit=ui.task.createDiv({cls:'gpt-submit'});submit.createEl('small',{text:'选中的笔记、要求和参考图会发送给ChatGPT。'});
+    this.action(submit, '加入 ChatGPT 网页生图队列', () => plugin.enqueue(options));
 
-    el.createEl('h3', { text: '定时任务' });
+    el=fold(ui.settings,'定时任务 · '+state.schedules.filter(s=>s.enabled).length+' 个启用');
     el.createEl('small', { text: '仅在 Obsidian 和插件运行时触发；每日任务不补跑错过的时间；一次任务到期后首次检查执行。默认未创建定时任务。' });
     const scheduleRow = el.createDiv({ cls: 'gpt-web-actions' });
     const mode = scheduleRow.createEl('select'); mode.createEl('option', { value: 'daily', text: '每天执行' }); mode.createEl('option', { value: 'once', text: '指定日期一次' });
@@ -553,24 +572,7 @@ class ImageView extends ItemView {
       this.action(row, schedule.enabled ? '停用' : '启用', async () => { schedule.enabled = !schedule.enabled; await plugin.persist(); this.render(); });
       this.action(row, '删除', async () => { state.schedules = state.schedules.filter(s => s.id !== schedule.id); await plugin.persist(); this.render(); });
     });
-    el.createEl('p',{text:'生图与批量文案共用全局队列，按加入顺序执行，同一时间仅运行一个任务。'});
-    el.createEl('h3', { text: `队列 · ${plugin.paused ? '已暂停' : '运行中'} · ${state.queue.filter(j => j.status === 'queued').length} 等待` });
-    const controls = el.createDiv({ cls: 'gpt-web-actions' });
-    this.action(controls, '暂停后续任务', () => { plugin.paused = true; this.render(); });
-    this.action(controls, '继续队列', () => { plugin.paused = false; void plugin.drain(); this.render(); });
-    this.action(controls, '清空已结束记录', () => plugin.clearFinishedQueueItems());
-    el.createEl('small', { text: '删除队列记录会保留已生成文件。停止执行仅中止本地任务等待，不撤销 ChatGPT 已开始的生成。' });
-    state.queue.filter(job=>job.kind!=='text').slice(-30).reverse().forEach(job => {
-      const row = el.createDiv({ cls: 'gpt-web-job' }); row.createEl('div', { text: `${job.title} · ${job.status} · ${job.phase || ''}` });
-      if (job.cleanupError) row.createEl('div', { text:(job.kind==='text'?'文案':'图片')+'已保存；会话清理失败：'+job.cleanupError });
-      if (job.status === 'succeeded' && job.conversationUrls?.length && (job.conversationsDeleted?.length || 0) < new Set(job.conversationUrls).size) this.action(row, '删除本任务 GPT 会话', async()=>{ await plugin.cleanupTaskConversations(job); this.render(); });
-      if (job.error) row.createEl('div', { text: job.error });
-      if (job.references?.length) row.createEl('small', { text: '本次选取 ' + job.references.length + ' 张参考图：' + job.references.map(file => path.basename(file)).join('；') });
-      if (job.outputPath) this.action(row, '打开任务目录', () => require('electron').shell.openPath(resolveOutputFolder(plugin.root(), job.outputPath)));
-      if (['failed','interrupted'].includes(job.status))this.action(row,'重试未完成任务',async()=>{job.status='queued';delete job.error;plugin.paused=false;await plugin.persist();void plugin.drain();this.render();});
-      if (job.status === 'queued') this.action(row, '取消排队', async () => { job.status = 'cancelled'; await plugin.persist(); this.render(); });
-      this.action(row, job.status === 'running' ? '停止并删除' : '删除记录', () => plugin.deleteQueueItem(job.id));
-    });
+    ui.settings.appendChild(advanced);renderSharedQueue(this,ui.queue);finishDashboard(container);
   }
 }
 

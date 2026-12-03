@@ -3,7 +3,7 @@ const path = require("node:path");
 const { randomUUID, createHash } = require("node:crypto");
 const { parseYaml } = require("obsidian");
 const { imageFileStem } = require("./workflow");
-const { textDefaults, textDatabasePath, groupCount, textPrompt, parseTextGroups, caseFingerprint, frontmatter, caseText, renderTextDatabase, defaultTextWorkflow } = require("./text-workflow");
+const { textDefaults, groupCount, textPrompt, parseTextGroups, caseFingerprint, frontmatter, caseText, renderTextDatabase, defaultTextWorkflow } = require("./text-workflow");
 async function folder(plugin, name) {
   let current = "";
   for (const part of name.split("/")) {
@@ -18,8 +18,11 @@ async function write(plugin, file, text) {
 }
 async function ensureTextSupport() {
   this.state.textOptions = { ...textDefaults, ...this.state.textOptions };
-  await folder(this, "GPT网页批量生图/公司转让工作流/公司转让-估值文案生成工作流");
-  await folder(this, "GPT网页批量生图/文案生成结果");
+  const workRoot=this.workRoot();const supportStorage=this.state.projectLayoutEnabled?this.projectStorage():null;
+  this.state.textOptions.workflowPath=require("./workflow-references").repairPaths([this.state.textOptions.workflowPath],this.app.vault.getMarkdownFiles())[0];
+  if(!this.app.vault.getAbstractFileByPath(this.state.textOptions.workflowPath))this.state.textOptions.workflowPath=this.state.textOptions.workflowPath.replace(/^GPT网页批量生图(?=\/)/,workRoot);
+  await folder(this,this.state.textOptions.workflowPath.split("/").slice(0,-1).join("/"));
+  await folder(this,supportStorage?supportStorage.textResults:this.workRoot()+"/文案生成结果");
   const p = this.state.textOptions.workflowPath, found = this.app.vault.getAbstractFileByPath(p);
   if (!found || !(await this.app.vault.read(found)).trim()) {
     if (found) {
@@ -27,9 +30,9 @@ async function ensureTextSupport() {
       await fs.mkdir(path.dirname(backup), { recursive: true });
       await fs.writeFile(backup, await this.app.vault.read(found), "utf8");
     }
-    await write(this, p, defaultTextWorkflow());
+    await write(this, p, defaultTextWorkflow(workRoot));
   }
-  if (!this.app.vault.getAbstractFileByPath(textDatabasePath)) await this.app.vault.create(textDatabasePath, renderTextDatabase());
+  if (!this.app.vault.getAbstractFileByPath(this.copyDatabasePath())) await this.app.vault.create(this.copyDatabasePath(), renderTextDatabase(workRoot,this.state.textOptions.workflowPath.split("/").slice(0,-1).join("/")));
   await this.persist();
 }
 async function readTextSources(options) {
@@ -43,7 +46,7 @@ async function readTextSources(options) {
   const text = await this.app.vault.read(knowledge);
   if (!text.trim()) throw Error("知识库笔记为空");
   if (content.length + text.length > 1e5) throw Error("所选规则超过10万字符，请缩小笔记范围");
-  return { workflow: content, knowledge: text, workflowPath: workflow.path, knowledgePath: knowledge.path };
+  return { workflow: content, knowledge: text, workflowPath: workflow.path, knowledgePath: knowledge.path,projectRoot:String(props?.["项目目录"]||this.state.projectRoot||"") };
 }
 async function enqueueText(raw) {
   const count = groupCount(raw.groupCount);
@@ -58,15 +61,16 @@ async function enqueueText(raw) {
   return job;
 }
 async function runTextJob(job) {
+  const storage=this.state.projectLayoutEnabled||job.sources.projectRoot?this.projectStorage(job.sources.projectRoot):null;
   if (!job.outputPath) {
-    const name = "文案生成-生成" + job.groupCount + "组-每组6个估值版本-" + imageFileStem();
-    await folder(this, "GPT网页批量生图/文案生成任务");
+    const name = "文案生成-生成" + job.groupCount + "组-"+path.basename(job.sources.workflowPath,".md")+"-" + imageFileStem();
+    await folder(this, (storage?storage.textTasks:this.workRoot()+"/文案生成任务"));
     for (let n = 1; ; n++) {
       const candidate = path.join(this.root(), "GPT网页批量生图/文案生成任务", name + (n === 1 ? "" : "-" + n));
       try {
         await fs.mkdir(candidate);
         job.outputPath = candidate;
-        job.textResultFolder = "GPT网页批量生图/文案生成结果/" + path.basename(candidate);
+        job.textResultFolder = (storage?storage.textResults:this.workRoot()+"/文案生成结果")+"/" + path.basename(candidate);
         break;
       } catch (e) {
         if (e.code !== "EEXIST") throw e;
@@ -95,7 +99,7 @@ async function runTextJob(job) {
       });
       if (response === void 0 || response === null) {
         job.pendingTextStart = start;
-        const result = await this.runWorker(job, "copy", { copyPrompt: prompt, referenceFiles: [], copyExistingUrl: job.textConversationUrl, resumeCopyUrl: !attempt ? job.pendingCopyUrl : void 0 }, job.outputPath);
+        const result = await this.runWorker(job, "copy", { copyPrompt: prompt, referenceFiles: [], copyExistingUrl: job.textConversationUrl, resumeCopyUrl: !attempt ? job.pendingCopyUrl : void 0,resumeOwnedCopy:!attempt&&job.copySubmissionPending }, job.outputPath);
         response = result.copyResponse;
         const url = result.conversationUrl || job.pendingCopyUrl;
         if (url) {
@@ -103,7 +107,7 @@ async function runTextJob(job) {
           job.conversationUrls = [url];
         }
         await fs.writeFile(responseFile, response, "utf8");
-        delete job.pendingCopyUrl;
+        delete job.pendingCopyUrl;delete job.copySubmissionPending;
         await this.persist();
       }
       try {
@@ -122,7 +126,7 @@ async function runTextJob(job) {
       const label = String(group.number).padStart(3, "0"), casePaths = [], fingerprints = [], hashes = [];
       for (let i = 0; i < group.cases.length; i++) {
         const item = group.cases[i], file2 = job.textResultFolder + "/文案/第" + label + "组-" + (i + 1) + ".md";
-        const metadata = { "记录类型": "估值文案", "任务ID": job.id, "组号": group.number, "组内序号": i + 1, ...item, "来源工作流": "[[" + job.sources.workflowPath.replace(/\.md$/, "") + "]]", "知识库引用": "[[" + job.sources.knowledgePath.replace(/\.md$/, "") + "]]", "生成时间": job.textRecordTimes[start], "状态": "已生成" };
+        const metadata = { "所属项目":storage?.name||"公司转让","项目目录":storage?.root||this.workRoot(),"资产形式":"文案","资产角色":"成品", "记录类型": "估值文案", "任务ID": job.id, "组号": group.number, "组内序号": i + 1, ...item, "来源工作流": "[[" + job.sources.workflowPath.replace(/\.md$/, "") + "]]", "知识库引用": "[[" + job.sources.knowledgePath.replace(/\.md$/, "") + "]]", "生成时间": job.textRecordTimes[start], "状态": "已生成" };
         const content2 = frontmatter(metadata) + "\n" + caseText(item) + "\n";
         await write(this, file2, content2);
         casePaths.push(file2);
@@ -130,7 +134,7 @@ async function runTextJob(job) {
         hashes.push(createHash("sha256").update(content2).digest("hex"));
       }
       const file = job.textResultFolder + "/分组/第" + label + "组.md";
-      const content = frontmatter({ "记录类型": "文案组", "任务ID": job.id, "组号": group.number, "文案条数": 6, "来源工作流": "[[" + job.sources.workflowPath.replace(/\.md$/, "") + "]]", "知识库引用": "[[" + job.sources.knowledgePath.replace(/\.md$/, "") + "]]", "生成时间": job.textRecordTimes[start], "状态": "已生成" }) + "\n# 第" + group.number + "组（6条）\n\n" + group.cases.map((item, i) => "## " + (i + 1) + "\n\n" + caseText(item) + "\n\n[[" + casePaths[i].replace(/\.md$/, "") + "|打开该条文案]]").join("\n\n");
+      const content = frontmatter({ "所属项目":storage?.name||"公司转让","项目目录":storage?.root||this.workRoot(),"资产形式":"文案","资产角色":"成品", "记录类型": "文案组", "任务ID": job.id, "组号": group.number, "文案条数": 6, "来源工作流": "[[" + job.sources.workflowPath.replace(/\.md$/, "") + "]]", "知识库引用": "[[" + job.sources.knowledgePath.replace(/\.md$/, "") + "]]", "生成时间": job.textRecordTimes[start], "状态": "已生成" }) + "\n# 第" + group.number + "组（6条）\n\n" + group.cases.map((item, i) => "## " + (i + 1) + "\n\n" + caseText(item) + "\n\n[[" + casePaths[i].replace(/\.md$/, "") + "|打开该条文案]]").join("\n\n");
       await write(this, file, content);
       records.push({ number: group.number, path: file, casePaths, fingerprints, hashes });
     }
@@ -145,8 +149,9 @@ async function runTextJob(job) {
     const text = await this.app.vault.read(this.app.vault.getAbstractFileByPath(group.path));
     sections.push(text.replace(/^---\r?\n[\s\S]*?\r?\n---\s*/, ""));
   }
-  await write(this, summary, "# 公司转让文案：" + job.groupCount + "组 / " + job.groupCount * 6 + "条\n\n" + sections.join("\n\n---\n\n"));
+  await write(this, summary, (storage?frontmatter({'所属项目':storage.name,'项目目录':storage.root,'资产形式':'文案','资产角色':'成品','记录类型':'文案汇总','状态':'已生成'}):'')+"# 公司转让文案：" + job.groupCount + "组 / " + job.groupCount * 6 + "条\n\n" + sections.join("\n\n---\n\n"));
   job.textSummary = summary;
+  if(storage){const record=path.relative(this.root(),job.outputPath).replace(/\\/g,'/')+'/任务记录.md';await write(this,record,frontmatter({'所属项目':storage.name,'项目目录':storage.root,'资产形式':'笔记','资产角色':'任务记录','状态':'已完成','生成组数':job.groupCount,'文案条数':job.groupCount*6})+'\n结果：[['+summary.replace(/\.md$/,'')+']]\n');}
   await this.verifyTextJob(job);
   if (job.options.deleteChatsAfterSave && job.conversationUrls?.length) {
     try {

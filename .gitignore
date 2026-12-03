@@ -16,3 +16,5 @@ migration-backups/
 *.pyc
 .DS_Store
 Thumbs.db
+
+test-artifacts/

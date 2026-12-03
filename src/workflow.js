@@ -23,7 +23,8 @@ function normalizeOptions(raw = {}) {
 function buildCopyPrompt(options, context) {
   return [
     options.copyTemplate || '你是图文策划。严格依据用户任务和所选笔记明确给出的业务规则、数据区间及组合方式，生成可直接渲染的图片文案和图片提示词。对于明确要求按区间或枚举组合数据的模板，按其规则填写具体数字，不要擅自改成待核实等占位内容。对于未授权组合、未提供的数据，不自行添加业务事实。',
-    options.tableSchema === 'shenzhen-resource-9' ? '本模板必须使用固定9列及固定顺序：序号｜区域｜行业方向｜成立年限｜纳税人类型｜票据情况｜银行情况｜异常记录｜区间。每张15到20行数据，不含表头。序号从1连续编号。区域使用深圳各区；每格填写明确值，区间使用带W单位的数字范围。禁止改回公司名称、注册资金、转让价等旧5列，禁止增删或随机交换列。底部保留2到3个优势短句，不把维护说明写进图片。' : options.requireConcreteTableData ? '本次是按用户给定规则组合数据的资源表格模板。必须给每一行填写具体的地区、公司名称、年限、注册资金和转让价，价格遵守地区区间，注册资金使用模板枚举，年限有具体数字。禁止输出待核实、待确认、待补充、未知、待定、未提供、仅供参考、非已核验在售资源、行业类型示例等占位或声明。底部严格只放模板规定的2到3个优势短句。笔记中的来源、维护说明和数据性质说明不属于图片正文，不要渲染。' : '',
+    options.tableSchema === 'shenzhen-resource-9' ? '本模板必须使用固定9列及固定顺序：序号｜区域｜行业方向｜成立年限｜纳税人类型｜票据情况｜银行情况｜异常记录｜区间。每张按指定行数生成完整数据，不含表头。序号从1连续编号。区域使用深圳各区；每格填写明确值，区间使用带W单位的数字范围。禁止改回公司名称、注册资金、转让价等旧5列，禁止增删或随机交换列。底部不放优势、卖点、标签、宣传短句或横幅，不预留优势区；将空间用于更多资源行。' : options.requireConcreteTableData ? '本次是按用户给定规则组合数据的资源表格模板。必须给每一行填写具体的地区、公司名称、年限、注册资金和转让价，价格遵守地区区间，注册资金使用模板枚举，年限有具体数字。禁止输出待核实、待确认、待补充、未知、待定、未提供、仅供参考、非已核验在售资源、行业类型示例等占位或声明。底部严格只放模板规定的2到3个优势短句。笔记中的来源、维护说明和数据性质说明不属于图片正文，不要渲染。' : '',
+    options.tableSchema==='shenzhen-resource-9'?'每张资源表必须有'+(options.tableMinRows||15)+'到'+(options.tableMaxRows||20)+'行，优先使用上限行数。不同图片使用不同完整数据，不得重复整张表或大段复用其他图片的行。':'',
     '每个图片提示词指定不同的背景、主色与表格行样式，避免整批只换标题。背景可用渐变、低对比网格、细点阵、几何色块、细纹或抽象曲线，保持文字区域清晰，禁止仿真拍摄。',
     '只输出 JSON：{"文案列表":[{"标题":"string","正文文案":"string","图片提示词":"string"}]}。',
     `文案列表必须正好 ${options.count} 条，每条对应一张独立图片，同风格但不重复。`,
@@ -42,11 +43,17 @@ function parseCopyItems(text, count, options = {}) {
   const data = JSON.parse(raw.slice(start, end + 1));
   const items = data['文案列表'];
   if (!Array.isArray(items) || items.length !== count) throw new Error(`需要 ${count} 条文案，实际收到 ${items?.length ?? 0} 条`);
+  const tableRowsSeen=[];
   return items.map((item, index) => {
     const exactText = String(item['正文文案'] || '').trim();
     const imagePrompt = String(item['图片提示词'] || '').trim();
     if (!exactText || !imagePrompt) throw new Error(`第 ${index + 1} 条缺少正文文案或图片提示词`);
-    if (options.tableSchema === 'shenzhen-resource-9') validateShenzhenResourceTable(exactText, index + 1);
+    if (options.tableSchema === 'shenzhen-resource-9') {
+      const rows=validateShenzhenResourceTable(exactText,index+1,options).map(r=>r.slice(1).join('|'));
+      if(tableRowsSeen.some(previous=>rows.filter(r=>previous.includes(r)).length>=Math.min(rows.length,previous.length)/2))throw new Error('第 '+(index+1)+' 张与前面的图片表格数据重复过多，停止生图');
+      tableRowsSeen.push(rows);
+      if(options.omitTableFooter&&/可随时变更|随时变更|可迁出|资料齐全|资源优势|优势[：:]/.test(exactText))throw new Error('第 '+(index+1)+' 张含已禁止的底部优势说明');
+    }
     else if (options.requireConcreteTableData) validateConcreteTable(exactText, index + 1);
     return { title: String(item['标题'] || ''), exactText, imagePrompt };
   });
@@ -70,14 +77,14 @@ function validateConcreteTable(text, index) {
   }
 }
 
-function validateShenzhenResourceTable(text, index) {
+function validateShenzhenResourceTable(text, index, options = {}) {
   if (/待核实|待确认|待补充|未知|待定|未提供|仅供参考|非已核验|行业类型示例/.test(text)) throw new Error('第 '+index+' 张含占位文字');
   const columns=['序号','区域','行业方向','成立年限','纳税人类型','票据情况','银行情况','异常记录','区间'];
   const split=line=>line.trim().replace(/^[|｜]|[|｜]$/g,'').split(/[|｜\t]/).map(value=>value.trim());
   const lines=text.split(/\r?\n/), header=lines.findIndex(line=>split(line)[0]==='序号');
   if(header<0 || JSON.stringify(split(lines[header]))!==JSON.stringify(columns)) throw new Error('第 '+index+' 张必须为固定9列且顺序与参考图一致');
   const rows=lines.slice(header+1).filter(line=>!/^[-—:|｜\s]+$/.test(line)&&(/^[\s|｜]*\d+\s*[|｜\t]/.test(line)||(line.match(/[|｜\t]/g)||[]).length>=8)).map(split);
-  if(rows.length<15 || rows.length>20) throw new Error('第 '+index+' 张必须有15到20行数据，不含表头');
+  if(rows.length<(options.tableMinRows||15) || rows.length>(options.tableMaxRows||20)) throw new Error('第 '+index+' 张必须有'+(options.tableMinRows||15)+'到'+(options.tableMaxRows||20)+'行数据，不含表头');
   rows.forEach((row,i)=>{
     if(row.length!==9 || row.some(value=>!value) || row[0]!==String(i+1)) throw new Error('第 '+index+' 张第 '+(i+1)+' 行列数、内容或序号不正确');
     if(!['福田','罗湖','南山','宝安','龙岗','龙华','光明','坪山','盐田','大鹏'].includes(row[1])) throw new Error('第 '+index+' 张区域须使用深圳各区');
@@ -85,7 +92,7 @@ function validateShenzhenResourceTable(text, index) {
     const range=row[8].match(/^(\d+(?:\.\d+)?)W\s*[-~～—–至]\s*(\d+(?:\.\d+)?)W$/i);
     if(!age || Number(age[1])<=0 || age[2]&&Number(age[2])<Number(age[1]) || !range || Number(range[1])<=0 || Number(range[2])<Number(range[1])) throw new Error('第 '+index+' 张年限或W金额区间不正确');
     if(!['小规模','一般纳税人'].includes(row[4]) || !['0申报','未开票','少量普票','零星开票'].includes(row[5]) || !['基本户已开无流水','基本户未开'].includes(row[6]) || row[7]!=='正常无异常') throw new Error('第 '+index+' 张纳税、票据、银行或异常字段不符合模板');
-  });
+  });return rows;
 }
 
 function taskFolderName(options, now = new Date()) {
@@ -107,7 +114,8 @@ function buildImagePrompt(options, items, referenceCount) {
       : options.referenceRoleMode === 'template-and-style-source'
       ? `本次附有 ${referenceCount} 张参考图：第一张为排版模板，其余仅供风格参考，不照搬旧文案。`
       : `本次附有 ${referenceCount} 张参考图，按序对应图片；参考图少于生成数量时循环使用。忽略旧图文字。`) : '本次无参考图，从零开始创作。',
-    '批内视觉多样性为强制要求：每张必须使用不同的背景方案，不得只换标题或只改主色。可选：冷白网格、米白细纹、深色渐变、浅色几何分区、柔和双色渐变、低对比抽象曲线、细点阵、双色块拼接。表格仍为清晰数字平面设计，不模拟纸张或拍摄场景；文字下方保持高对比纯净底色。标题区、行条纹、价格高亮和底部优势区也应轮换组合。',
+    '批内视觉多样性为强制要求：每张必须使用不同的背景方案，不得只换标题或只改主色。可选：冷白网格、米白细纹、深色渐变、浅色几何分区、柔和双色渐变、低对比抽象曲线、细点阵、双色块拼接。表格仍为清晰数字平面设计，不模拟纸张或拍摄场景；文字下方保持高对比纯净底色。标题区、行条纹和价格高亮也应轮换组合。',
+    options.omitTableFooter?'底部不放任何优势说明、宣传短句、胶囊标签、横幅或额外卖点。不照搬参考图中的可随时变更、资料齐全、可迁出等文字，也不保留它们的空白版块。表格向下延伸，优先放'+(options.tableMaxRows||20)+'行资源，至少'+(options.tableMinRows||18)+'行；标题加表格就是完整成品。':'',
     ...items.map((item, index) => {
       const fallback = /背景|配色|主色|底色|#[0-9a-f]{3,8}/i.test(item.imagePrompt) ? '' : '本张背景方案：' + ['冷白背景＋浅蓝细网格，深蓝标题与亮黄价格强调','暖米白细纹背景＋鼠尾草绿几何色块，奶油色交替行','深藏青渐变背景＋浅色浮层表格，青绿细线与金色数字','浅紫到浅蓝柔和渐变＋低对比抽象曲线，紫灰表头','象牙白背景＋珊瑚橙双色块拼接，黑色粗标题','浅灰细点阵背景＋青蓝不对称分区，深色表头','薄荷绿渐变背景＋角落半透明几何框，墨绿标题','暖沙色背景＋低对比等高线纹理，棕黑表头与铜色重点','浅玫瑰灰背景＋细斜线与错位色块，酒红色价格强调','冰蓝背景＋柔和放射渐变，灰蓝表头与橙色细标'][((index + (Number(options.visualSeed) || 0)) % 10)] + '，不得与同批其他图片使用相同背景。';
       return ['【图片 ' + (index + 1) + '】', '视觉要求：' + item.imagePrompt, fallback, 'Exact text to render:', item.exactText].filter(Boolean).join('\n');

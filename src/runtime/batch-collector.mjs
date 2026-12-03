@@ -7,7 +7,7 @@ export async function collectCompletedReply({readState,readImages,seen,timeoutMs
     if(response.responseComplete){completedSince ??= now();}else completedSince=null;
     const fresh=images.filter(i=>!seen.includes(i.src));
     if(now()-lastProgress>=15000){lastProgress=now();await onProgress(response,fresh,now()-started);}
-    if(fresh.length&&response.responseComplete&&completedSince!==null&&now()-completedSince>=10000&&now()-stableSince>=10000)return fresh;
+    if(response.responseComplete&&completedSince!==null&&now()-completedSince>=10000&&now()-stableSince>=10000)return fresh;
     await wait(2500);
   }
   throw new Error('等待当前会话回答完毕超时，已保留会话和断点；未将生成中的部分图片误判为整批完成');

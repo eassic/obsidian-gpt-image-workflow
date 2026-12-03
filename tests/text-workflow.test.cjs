@@ -45,7 +45,7 @@ test("three groups save eighteen cases, reuse chat, resume only remaining group 
     await fs.writeFile(path.join(root, p), t);
     entries.set(p, { path: p });
   }, modify: async (p, t) => fs.writeFile(path.join(root, p.path), t), read: async (p) => fs.readFile(path.join(root, p.path), "utf8") };
-  const plugin = { ...service, app: { vault }, root: () => root, persist: async () => {
+  const plugin = { ...service,state:{}, app: { vault }, root: () => root,workRoot:()=>"GPT网页批量生图", persist: async () => {
   }, refresh: () => {
   } };
   let requests = [];

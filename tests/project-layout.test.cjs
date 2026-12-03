@@ -1,0 +1,2 @@
+const {test}=require('node:test'),assert=require('node:assert/strict');const {projectLayout}=require('../src/project-layout');
+test('project roles have deterministic storage locations and reject escaping paths',()=>{const p=projectLayout('项目/公司转让');assert.equal(p.imageTasks,'项目/公司转让/04-任务记录/图片生成');assert.equal(p.textTasks,'项目/公司转让/04-任务记录/文案生成');assert.equal(p.textResults,'项目/公司转让/03-成品/文案');assert.equal(p.imageIndex,'项目/公司转让/05-数据库/图片索引');for(const root of ['/outside','X:/outside','../outside','项目/../outside'])assert.throws(()=>projectLayout(root));});
