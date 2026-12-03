@@ -17,11 +17,13 @@ test('automatic exclusions target local payloads and preserve business notes and
     await file('10-业务/公司转让/04-任务记录/图片生成/大任务/trace.json', Buffer.alloc(1100000));
     await file('10-业务/公司转让/04-任务记录/图片生成/只有图片/image.png', Buffer.alloc(1100000));
     await file('20-个人成长/手工指定/.obsidian-local', '');
+    await file('新建工具/pyproject.toml','');
+    await file('新建工具/main.py',Buffer.alloc(1100000));
     const matches = await discoverLocalFolders(root, { thresholdMB: 1, taskThresholdMB: 1 });
-    assert.deepEqual(matches.map(x => x.folder).sort(), ['10-业务/公司转让/代码/node_modules', '10-业务/公司转让/模型/models', '40-工具与自动化/软件', '10-业务/公司转让/04-任务记录/图片生成/大任务', '20-个人成长/手工指定'].sort());
+    assert.deepEqual(matches.map(x => x.folder).sort(), ['10-业务/公司转让/代码/node_modules', '10-业务/公司转让/模型/models', '40-工具与自动化/软件', '10-业务/公司转让/04-任务记录/图片生成/大任务', '20-个人成长/手工指定','新建工具'].sort());
     const sync = { filter: { ignoreFolders: ['用户手工排除'], allowTypes: new Set(['pdf']) }, changeFilter(fn) { fn(this.filter); }, forceSaveData() { this.saved = true; } };
     const result = applyFolderExclusions(sync, matches);
-    assert.equal(result.added.length, 5);
+    assert.equal(result.added.length, 6);
     assert(sync.filter.ignoreFolders.includes('用户手工排除'));
     assert.deepEqual([...sync.filter.allowTypes], ['pdf']);
     assert.equal(applyFolderExclusions(sync, matches).added.length, 0);

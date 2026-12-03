@@ -7,6 +7,7 @@ const media = new Set('bmp png jpg jpeg gif svg webp avif mp3 wav m4a 3gp flac o
 const code = new Set(['.py', '.js', '.ts', '.tsx', '.ps1', '.exe', '.dll', '.pyd', '.so']);
 const binary = new Set(['.bin', '.onnx', '.safetensors', '.gguf', '.exe', '.dll', '.pyd', '.so']);
 const manifests = new Set(['package.json', 'pyproject.toml', 'requirements.txt', 'Cargo.toml', 'go.mod']);
+const categories = new Set(['00-导航与规范','10-业务','20-个人成长','30-资料与书籍','40-工具与自动化','99-收集箱']);
 const empty = () => ({ bytes: 0, nonMediaBytes: 0, codeFiles: 0, binaries: 0, manifest: false });
 
 async function discoverLocalFolders(root, options = {}) {
@@ -45,7 +46,7 @@ async function discoverLocalFolders(root, options = {}) {
     }
     const parts = relative.split('/');
     // Never exclude a top-level category or an entire business based on size.
-    const protectedFolder = !relative || parts.length === 1 || (parts[0] === '10-业务' && parts.length === 2);
+    const protectedFolder = !relative || (parts.length === 1 && categories.has(parts[0])) || (parts[0] === '10-业务' && parts.length === 2);
     const modelFolder = /^(models?|模型|模型文件)$/i.test(parts.at(-1)) && total.binaries > 0;
     const toolProject = total.manifest && total.codeFiles > 0 && total.nonMediaBytes >= threshold;
     const software = parts[0] === '40-工具与自动化' && parts.length >= 2 && total.binaries > 0 && total.nonMediaBytes >= threshold;
