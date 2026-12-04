@@ -1,0 +1,3 @@
+const {test}=require('node:test');const assert=require('node:assert/strict');const h=require('../src/job-history');
+test('failure survives retry and success has its own completion time',()=>{const j={status:'queued'};h.begin(j,'2026-12-04T00:00:00Z');j.status='failed';j.error='上传失败';h.finish(j,'2026-12-04T00:01:00Z');h.begin(j,'2026-12-04T00:02:00Z');assert.equal(j.error,undefined);assert.equal(j.completedAt,undefined);j.status='succeeded';h.finish(j,'2026-12-04T00:05:00Z');assert.equal(j.attempts.length,2);assert.equal(j.attempts[0].error,'上传失败');assert.match(h.lines(j)[1],/成功时间/);});
+test('legacy times remain unknown and failures are labelled accurately',()=>{assert.match(h.lines({status:'failed'})[1],/失败时间：未记录/);assert.equal(h.time('bad'),'未记录');});

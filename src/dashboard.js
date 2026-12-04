@@ -1,3 +1,4 @@
+const history = require('./job-history');
 const path = require("node:path");
 function fold(el, title) {
   const d = el.createEl("details", { cls: "gpt-fold" });
@@ -28,17 +29,23 @@ function renderSharedQueue(view, el) {
   const list = el.createDiv({ cls: "gpt-queue-list" });
   const rank = (j) => j.status === "running" ? 0 : j.status === "queued" ? 1 : 2;
   queue.map((j, i) => ({ j, i })).sort((a, b) => rank(a.j) - rank(b.j) || (rank(a.j) < 2 ? a.i - b.i : b.i - a.i)).slice(0, 30).forEach(({ j: job }) => {
-    const ended = ["succeeded", "cancelled"].includes(job.status), row = ended ? fold(list, (job.kind === "text" ? "文案 · " : "图片 · ") + job.title + " · " + job.status) : list.createDiv({ cls: "gpt-web-job" });
+    const ended = ["succeeded", "cancelled"].includes(job.status), row = ended ? fold(list, (job.kind === "text" ? "文案 · " : "图片 · ") + job.title + " · " + (history.labels[job.status] || job.status) + ' · ' + history.time(job.completedAt)) : list.createDiv({ cls: "gpt-web-job" });
     if (!ended) row.createEl("strong", { text: (job.kind === "text" ? "文案 · " : "图片 · ") + job.title });
-    row.createEl("p", { text: job.phase || job.status });
-    if (job.error) fold(row, "查看失败原因").createEl("small", { text: job.error });
+    row.createEl("p", { text: (history.labels[job.status] || job.status) + (job.status === 'running' && job.phase ? ' · ' + job.phase : '') });
+    row.createEl('small', {text:'加入队列：'+history.time(job.createdAt)});
+    for(const text of history.lines(job)) row.createEl('div',{cls:'gpt-job-time',text});
+    const previous=(job.attempts||[]).filter(a=>a.startedAt!==job.startedAt);
+    if(previous.length){const panel=fold(row,'历史执行记录（'+previous.length+'次）');for(const a of previous){panel.createEl('p',{text:(history.labels[a.status]||a.status)+' · '+history.lines(a).join('；')+(a.error?'；原因：'+a.error:'')});}}
+    if(['failed','interrupted'].includes(job.status)) row.createEl('p',{text:'原因：'+(job.error||'旧记录未保存原因')});
+    if (job.technicalError && job.technicalError !== job.error) fold(row, "技术详情").createEl("small", { text: job.technicalError });
     if (job.cleanupError) row.createEl("small", { text: "结果已保存；会话清理失败：" + job.cleanupError });
     if (job.references?.length) fold(row, "本次 " + job.references.length + " 张参考图").createEl("small", { text: job.references.map((f) => path.basename(f)).join("；") });
     if (job.textSummary) view.action(row, "打开文案", () => view.openFile(job.textSummary));
     if (job.outputPath) view.action(row, "任务目录", () => require("electron").shell.openPath(job.outputPath));
     if (!job.superseded && ["failed", "interrupted"].includes(job.status)) view.action(row, "重试未完成", async () => {
+      job.attempts ||= [];if(job.startedAt&&!job.attempts.some(a=>a.startedAt===job.startedAt))job.attempts.push({startedAt:job.startedAt,completedAt:job.completedAt,status:job.status,error:job.error,technicalError:job.technicalError});
       job.status = "queued";
-      delete job.error;
+      delete job.startedAt;delete job.completedAt;delete job.error;delete job.technicalError;
       p.paused = false;
       await p.persist();
       void p.drain();

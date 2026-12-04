@@ -38,7 +38,7 @@ module.exports = class GptWebBatchImages extends Plugin {
       template.options.title === this.state.options.title && JSON.stringify(template.options.notePaths) === JSON.stringify(this.state.options.notePaths))?.id || '';
     this.paused = true;
     for (const job of this.state.queue) {
-      if (['running', 'queued'].includes(job.status)) { job.status = 'interrupted'; job.error = '插件重新载入，未自动重发；请检查 ChatGPT 和下载文件后再重试'; }
+      if (['running', 'queued'].includes(job.status)) { job.status = 'interrupted'; job.completedAt = new Date().toISOString(); job.error = '插件重新载入，未自动重发；请检查 ChatGPT 和下载文件后再重试'; }
     }
     await this.persist();
     this.registerView(VIEW, leaf => new ImageView(leaf, this));
@@ -327,7 +327,7 @@ module.exports = class GptWebBatchImages extends Plugin {
     if (this.running || this.paused || this.stopped) return;
     const job = this.state.queue.find(item => item.status === 'queued');
     if (!job) return;
-    this.running = true; job.status = 'running'; job.startedAt = new Date().toISOString();
+    this.running = true; require('./job-history').begin(job);
     try {
       await this.persist();
       if(job.kind==='text'){await this.runTextJob(job);new Notice(job.phase);return;}
@@ -414,7 +414,7 @@ module.exports = class GptWebBatchImages extends Plugin {
       job.error = /填写ChatGPT当前输入框失败|locator\.fill/.test(error.message) ? '提示词填写未确认，任务已暂停；保留当前网页和断点，未重复发送。详细原因已记录在任务日志。' : String(error.message).replace(/\u001b\[[0-9;]*m/g,''); this.paused = true;
       if (!job.removed) new Notice(`${job.kind==='text'?'文案生成':'生图'}失败，队列已暂停：${error.message}`, 12000);
     } finally {
-      job.completedAt = new Date().toISOString(); this.running = false;
+      require('./job-history').finish(job); this.running = false;
       await this.persist(); this.refresh(); if (!this.stopped) void this.drain();
     }
   }
