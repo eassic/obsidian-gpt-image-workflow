@@ -109,11 +109,8 @@ function buildImagePrompt(options, items, referenceCount) {
     `Output ${items.length} separate standalone PNG image files. Do not merge them into a collage, grid or long image.`,
     `图片比例：${options.aspectRatio}；尺寸偏好：${options.size || '自动（按比例）'}；质量偏好：${options.quality}。`,
     `模型偏好：${options.model}（网页实际模型由 ChatGPT 决定）。`,
-    referenceCount ? (options.countMode === 'source-minus-template'
-      ? `首张是版式模板。第 2 张起各自提供一张输出图的文字内容：图片 i 仅采用第 i+1 张参考图的文字，全部使用首张版式。`
-      : options.referenceRoleMode === 'template-and-style-source'
-      ? `本次附有 ${referenceCount} 张参考图：第一张为排版模板，其余仅供风格参考，不照搬旧文案。`
-      : `本次附有 ${referenceCount} 张参考图，按序对应图片；参考图少于生成数量时循环使用。忽略旧图文字。`) : '本次无参考图，从零开始创作。',
+    referenceCount ? '本条消息只附有一张当前参考图，仅借鉴该图的视觉样式；忽略本会话历史参考图和历史成品。文字及公司资源数据只使用本条消息的独立正文，不复制参考图旧文字。' : '本条消息没有参考图，请仅按当前独立正文和视觉要求从零生成一张图片；忽略历史图片和历史资源数据。',
+    '当前只生成这一张独立PNG，不生成其他编号、不拼图。生成后结束本次回复，等待脚本下载核验后发送下一张任务；后续任务继续使用本会话。',
     '批内视觉多样性为强制要求：每张必须使用不同的背景方案，不得只换标题或只改主色。可选：冷白网格、米白细纹、深色渐变、浅色几何分区、柔和双色渐变、低对比抽象曲线、细点阵、双色块拼接。表格仍为清晰数字平面设计，不模拟纸张或拍摄场景；文字下方保持高对比纯净底色。标题区、行条纹和价格高亮也应轮换组合。',
     options.omitTableFooter?'底部不放任何优势说明、宣传短句、胶囊标签、横幅或额外卖点。不照搬参考图中的可随时变更、资料齐全、可迁出等文字，也不保留它们的空白版块。表格向下延伸，优先放'+(options.tableMaxRows||20)+'行资源，至少'+(options.tableMinRows||18)+'行；标题加表格就是完整成品。':'',
     ...items.map((item, index) => {

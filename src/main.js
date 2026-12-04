@@ -589,7 +589,7 @@ class ImageView extends ItemView {
     field('质量偏好', 'quality', ['auto', 'low', 'medium', 'high'].map(v => [v, v]));
     field('批量图文组数', 'count', Array.from({ length: 10 }, (_, i) => [String(i + 1), `${i + 1} 组 / ${i + 1} 张独立图片`]));
     field('生成数量规则', 'countMode', [['fixed', '使用上面指定的组数'], ['source-minus-template', '参考图张数减 1（首张为模板）']]);
-    el.createEl('small',{text:'每次仅上传1张参考图并生成1张；下载核验完成后再生成下一张，全程同一会话。'});
+    el.createEl('small',{text:'文生图：每次提交1份独立提示词。图生图：每次上传1张参考图及对应提示词。每次只生成1张，下载核验后继续下一张，全程同一会话。'});
     field('成品图片输出目录（支持任意本地文件夹）', 'outputFolder');
     this.action(el, '选择输出文件夹…', () => plugin.pickOutputFolder());
     el.createEl('small',{text:'PNG直接存到所选目录；任务资料仅留在仓库。'});
