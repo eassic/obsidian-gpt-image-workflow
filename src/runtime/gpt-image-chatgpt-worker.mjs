@@ -471,8 +471,10 @@ async function waitForDebugBrowser(chromium, { profileDir, debugPort, baseUrl, t
 }
 
 async function resolvePage(context, baseUrl, tracePath = '') {
-  const existing = context.pages().find((candidate) => String(candidate.url()).startsWith(baseUrl));
-  const page = existing || context.pages()[0] || (await context.newPage());
+  const pages = context.browser()?.contexts().flatMap(c => c.pages()) || context.pages();
+  const existing = pages.find(candidate => !candidate.isClosed() && /^https:\/\/(?:www\.)?chatgpt\.com(?:\/|$)/i.test(candidate.url()));
+  const page = existing || await context.newPage();
+  await writeTrace(tracePath, 'session-page:selection', { reused:!!existing, url:page.url(), existingGptTabs:pages.filter(p=>/^https:\/\/chatgpt\.com/.test(p.url())).length });
   if (!String(page.url()).startsWith(baseUrl)) {
     await gotoWithSingleRetry(page, baseUrl, {
       tracePrefix: 'session-open',
