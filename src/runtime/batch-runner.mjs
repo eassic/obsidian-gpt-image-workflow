@@ -17,6 +17,7 @@ export async function runImageBatch({ outputFiles, state, ops, save }) {
       if (state.downloaded.some(item => item.hash === hash)) { await save(state); continue; }
       state.downloaded.push({ path: outputFiles[index], hash, src: image.src });
       await save(state);
+      if (ops.singleImagePerSubmission) break; // One accepted download completes this submission before advancing.
     }
     if (state.downloaded.length === outputFiles.length) break;
     if (ops.requireSingleReply) throw new Error('本次回复仅生成 '+state.downloaded.length+'/'+outputFiles.length+' 张独立图片，已保留会话及下载断点，未误报整批完成');

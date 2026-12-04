@@ -1496,6 +1496,7 @@ async function runBrowserTask(payload) {
           state.seen=[...new Set([...(state.seen||[]),...(await getGeneratedImageSources(session.page)).map(image=>image.src)])];
           state.submissionStarted=true;state.url=session.page.url();await save(state);await submitWindow(0);
         },
+        singleImagePerSubmission:true,
         collect: async remaining => collectCompletedReply({
           timeoutMs:Math.max(420000,remaining*120000),seen:state.seen || [],
           readState:async()=>{await ensureNoVisibleWorkflowErrors(session.page);return session.page.evaluate(readComposerState);},

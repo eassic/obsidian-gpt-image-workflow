@@ -366,7 +366,7 @@ module.exports = class GptWebBatchImages extends Plugin {
       const imageTasks=createImageTasks(job.options,items,job.references);
       const rounds=planImageRounds(imageTasks);
       for(const round of rounds)await fs.writeFile(path.join(absolute,'image-round-'+String(round.round).padStart(2,'0')+'-prompt.txt'),'请使用图像生成工具生成 '+round.tasks.length+' 个独立PNG图片文件，每次1张，分'+round.tasks.length+'次生成。\n\n'+round.prompt,'utf8');
-      await fs.writeFile(path.join(absolute,'generation-plan.json'),JSON.stringify({maxPerRound:5,total:items.length,rounds:rounds.map(r=>({round:r.round,images:r.tasks.map(t=>t.number),referenceFiles:r.referenceFiles,promptFile:'image-round-'+String(r.round).padStart(2,'0')+'-prompt.txt'}))},null,2),'utf8');
+      await fs.writeFile(path.join(absolute,'generation-plan.json'),JSON.stringify({maxPerRound:1,total:items.length,rounds:rounds.map(r=>({round:r.round,images:r.tasks.map(t=>t.number),referenceFiles:r.referenceFiles,promptFile:'image-round-'+String(r.round).padStart(2,'0')+'-prompt.txt'}))},null,2),'utf8');
       const imagePrompt=rounds.map(r=>'第'+r.round+'轮（'+r.tasks.length+'张）\n'+r.prompt).join('\n\n');
       await fs.writeFile(path.join(absolute, 'image-prompt.txt'), imagePrompt, 'utf8');
       job.phase = '文案已读取，正在提交图片生成'; await this.persist(); this.refresh();
@@ -589,7 +589,7 @@ class ImageView extends ItemView {
     field('质量偏好', 'quality', ['auto', 'low', 'medium', 'high'].map(v => [v, v]));
     field('批量图文组数', 'count', Array.from({ length: 10 }, (_, i) => [String(i + 1), `${i + 1} 组 / ${i + 1} 张独立图片`]));
     field('生成数量规则', 'countMode', [['fixed', '使用上面指定的组数'], ['source-minus-template', '参考图张数减 1（首张为模板）']]);
-    el.createEl('small',{text:'脚本每轮最多5张；10张自动分两轮，同一会话执行。'});
+    el.createEl('small',{text:'每次仅上传1张参考图并生成1张；下载核验完成后再生成下一张，全程同一会话。'});
     field('成品图片输出目录（支持任意本地文件夹）', 'outputFolder');
     this.action(el, '选择输出文件夹…', () => plugin.pickOutputFolder());
     el.createEl('small',{text:'PNG直接存到所选目录；任务资料仅留在仓库。'});
