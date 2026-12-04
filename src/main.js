@@ -362,7 +362,12 @@ module.exports = class GptWebBatchImages extends Plugin {
       job.copyReferencesUploaded ??= job.options.countMode === 'source-minus-template';
       if (copy.conversationUrl) { job.copyConversationUrl = copy.conversationUrl; job.conversationUrls = [...new Set([...(job.conversationUrls || []), copy.conversationUrl])]; }
       await this.persist();
-      const items = parseCopyItems(copy.copyResponse, job.options.count, job.options);
+      const items = await require('./copy-repair').repairCopy(copy.copyResponse, job.options, async(prompt,number,attempt)=>{
+        job.phase='正在修复第 '+number+' 张文案（'+attempt+'/3）';await this.persist();this.refresh();
+        await fs.writeFile(path.join(absolute,'copy-repair-'+number+'-'+attempt+'-prompt.txt'),prompt,'utf8');
+        const result=await this.runWorker(job,'copy',{copyPrompt:prompt,copyExistingUrl:job.copyConversationUrl,referenceFiles:[]},absolute);
+        await fs.writeFile(path.join(absolute,'copy-repair-'+number+'-'+attempt+'-response.txt'),result.copyResponse,'utf8');return result.copyResponse;
+      },async text=>fs.writeFile(path.join(absolute,'copy-response.txt'),text,'utf8'));
       const imageTasks=createImageTasks(job.options,items,job.references);
       const rounds=planImageRounds(imageTasks);
       for(const round of rounds)await fs.writeFile(path.join(absolute,'image-round-'+String(round.round).padStart(2,'0')+'-prompt.txt'),'请使用图像生成工具生成 '+round.tasks.length+' 个独立PNG图片文件，每次1张，分'+round.tasks.length+'次生成。\n\n'+round.prompt,'utf8');
