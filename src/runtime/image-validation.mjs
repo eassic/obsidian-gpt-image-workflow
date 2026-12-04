@@ -17,6 +17,7 @@ export function assessTableImage(ocr, task, options) {
   const text = clean(ocr.text), reasons = [];
   if ((text.match(/公司转让/g) || []).length > 1 || (text.match(/序号/g) || []).length > 1) reasons.push("检测到多份表格或多个公司转让标题，疑似拼图");
   if (/可随时变更|随时变更|资料齐全|可迁出/.test(text)) reasons.push("仍有底部优势说明");
+  if(/示例|样例|演示/.test(text)) reasons.push("成品出现示例类禁用词");
   const title = clean(task.title).replace(/类/g, "");
   if (title && !text.replace(/类/g, "").includes(title)) reasons.push("标题与当前编号文案不符");
   const serial = new Set((ocr.words || []).filter((w) => w.x < ocr.width * 0.15 && w.y > ocr.height * 0.18).map((w) => clean(w.text).replace(/[O]/g, "0").replace(/[Il]/g, "1")).filter((t) => /^\d{1,2}$/.test(t)).map(Number).filter((n) => n >= 1 && n <= (options.tableMaxRows || 20)));
