@@ -43,7 +43,7 @@ function parseCopyItems(text, count, options = {}) {
   const data = JSON.parse(raw.slice(start, end + 1));
   const items = data['文案列表'];
   if (!Array.isArray(items) || items.length !== count) throw new Error(`需要 ${count} 条文案，实际收到 ${items?.length ?? 0} 条`);
-  const tableRowsSeen=[];
+  const tableRowsSeen=[];const priceOrders=[];
   return items.map((item, index) => {
     const exactText = String(item['正文文案'] || '').trim();
     const imagePrompt = String(item['图片提示词'] || '').trim();
@@ -51,6 +51,9 @@ function parseCopyItems(text, count, options = {}) {
     if (options.tableSchema === 'shenzhen-resource-9') {
       const rows=validateShenzhenResourceTable(exactText,index+1,options).map(r=>r.slice(1).join('|'));
       if(tableRowsSeen.some(previous=>rows.filter(r=>previous.includes(r)).length>=Math.min(rows.length,previous.length)/2))throw new Error('第 '+(index+1)+' 张与前面的图片表格数据重复过多，停止生图');
+      const priceOrder=rows.map(r=>r.split('|').at(-1));
+      if(priceOrders.some(prev=>priceOrder.filter((v,i)=>v===prev[i]).length>=priceOrder.length*0.6))throw new Error('第 '+(index+1)+' 张与前图价格排列重复达到60%，请重新生成独立文案');
+      priceOrders.push(priceOrder);
       tableRowsSeen.push(rows);
       if(options.omitTableFooter&&/可随时变更|随时变更|可迁出|资料齐全|资源优势|优势[：:]/.test(exactText))throw new Error('第 '+(index+1)+' 张含已禁止的底部优势说明');
     }
@@ -105,6 +108,7 @@ function taskFolderName(options, now = new Date()) {
 
 function buildImagePrompt(options, items, referenceCount) {
   return [
+    '各图必须独立组合资源与行序；不得沿用上一张的地区排序、价格序列或整行数据。价格与年限必须遵循业务模板允许的范围。',
     options.imageTemplate || '按下面的文案和视觉要求生成图片。文字清晰准确，保留业务事实，不添加联系方式、二维码或多余文字。',
     `Output ${items.length} separate standalone PNG image files. Do not merge them into a collage, grid or long image.`,
     `图片比例：${options.aspectRatio}；尺寸偏好：${options.size || '自动（按比例）'}；质量偏好：${options.quality}。`,

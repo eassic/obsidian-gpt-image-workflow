@@ -1,7 +1,7 @@
 {
   "id": "gpt-web-batch-images",
   "name": "GPT网页批量生成",
-  "version": "0.8.7",
+  "version": "0.8.8",
   "minAppVersion": "1.5.0",
   "description": "独立运行的 ChatGPT 网页图片与文案批量生成工作台，内置执行器，共享串行队列，支持笔记、知识库、参考图与模板。",
   "author": "eassic",
