@@ -1473,6 +1473,7 @@ async function runBrowserTask(payload) {
       const save = async value => { await fs.writeFile(checkpointPath, JSON.stringify(value, null, 2), 'utf8'); if (value.url) emit('progress', {conversationUrl:value.url,text:'同一会话已下载 '+value.downloaded.length+'/'+outputFiles.length+' 张'}); };
       const submitWindow=async done=>{
         const window=imageWindow(payload,done);
+        if(window.tasks.length!==1||window.referenceFiles.length>1)throw new Error('逐张执行约束失败：每条消息只能包含1份任务及最多1张参考图');
         if(!state.window||state.window.start!==done||state.window.confirmed)state.window={start:done,referencesAttached:false};
         await save(state);
         if(!state.window.referencesAttached){
