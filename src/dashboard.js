@@ -1,3 +1,4 @@
+const {products,reveal}=require('./job-products');
 const history = require('./job-history');
 const path = require("node:path");
 function fold(el, title) {
@@ -40,6 +41,11 @@ function renderSharedQueue(view, el) {
     if (job.technicalError && job.technicalError !== job.error) fold(row, "技术详情").createEl("small", { text: job.technicalError });
     if (job.cleanupError) row.createEl("small", { text: "结果已保存；会话清理失败：" + job.cleanupError });
     if (job.references?.length) fold(row, "本次 " + job.references.length + " 张参考图").createEl("small", { text: job.references.map((f) => path.basename(f)).join("；") });
+    const outputs=products(job,p.root());
+    if(outputs.length){
+      view.action(row,'定位成品',()=>reveal(outputs[0],require('electron').shell));
+      if(outputs.length>1){const files=fold(row,'成品文件（'+outputs.length+'个，点击定位）');outputs.forEach((file,i)=>view.action(files,(i+1)+'. '+path.basename(file),()=>reveal(file,require('electron').shell)));}
+    }
     if (job.textSummary) view.action(row, "打开文案", () => view.openFile(job.textSummary));
     if (job.outputPath) view.action(row, "任务目录", () => require("electron").shell.openPath(job.outputPath));
     if (!job.superseded && ["failed", "interrupted"].includes(job.status)) view.action(row, "重试未完成", async () => {
