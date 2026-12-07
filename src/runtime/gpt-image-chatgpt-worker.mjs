@@ -1,3 +1,4 @@
+import {deliverCompleted,deliveryReport} from './partial-delivery.mjs';
 import {readCurrentImageFailure} from './image-failure.mjs';
 import {designAnalysisPrompt,parseDesignAnalysis,designInstruction} from './reference-design.mjs';
 import {readImagePng} from './image-download.mjs';
@@ -1474,7 +1475,8 @@ async function runBrowserTask(payload) {
     if (payload.batchMode) {
       const checkpointPath = path.join(path.dirname(outputFiles[0]), 'batch-state.json');
       let state = await fs.readFile(checkpointPath, 'utf8').then(JSON.parse).catch(error => { if (error.code === 'ENOENT') return {}; throw error; });
-      const save = async value => { await fs.writeFile(checkpointPath, JSON.stringify(value, null, 2), 'utf8'); if (value.url) emit('progress', {conversationUrl:value.url,text:'同一会话已下载 '+value.downloaded.length+'/'+outputFiles.length+' 张'}); };
+      const persistState=async()=>fs.writeFile(checkpointPath,JSON.stringify(state,null,2),'utf8');
+      const save = async value => { await persistState(); await deliverCompleted(value,payload.finalOutputFolder,payload.stripMetadata,persistState);await fs.writeFile(path.join(path.dirname(outputFiles[0]),'交付报告.md'),deliveryReport(value,outputFiles.length),'utf8');if(value.url)emit('progress',{conversationUrl:value.url,delivered:(value.downloaded||[]).filter(d=>d.finalHash).map(d=>({index:outputFiles.indexOf(d.path),path:d.finalPath,hash:d.finalHash})),text:'已交付 '+(value.downloaded||[]).length+'/'+outputFiles.length+' 张'}); };
       const submitWindow=async done=>{
         state.seen=[...new Set([...(state.seen||[]),...(await getGeneratedImageSources(session.page)).map(i=>i.src)])];
         const window=imageWindow(payload,done);
@@ -1517,10 +1519,17 @@ async function runBrowserTask(payload) {
         const prompt=buildImageGenerationSubmissionPrompt({prompt:window.prompt+(state.window.design?designInstruction(state.window.design):''),imageCount:window.tasks.length,attachedReferenceImageCount:window.referenceFiles.length,attachedPromptFileCount:0,referenceRoleMode:payload.referenceRoleMode});
         await fs.writeFile(path.join(path.dirname(outputFiles[0]),'image-round-'+String(done+1).padStart(2,'0')+'-submitted.txt'),prompt,'utf8');
         await sendComposerMessage(session.page,prompt,{tracePrefix:'batch-window',onTrace:(event,data)=>writeTrace(tracePath,event,data)});
-        state.window.confirmed=true;await save(state);
+        state.window.confirmed=true;state.url=session.page.url();await save(state);
       };
-      const result = await runImageBatch({ outputFiles, state, save, ops: {
-        requireSingleReply: false,
+      let result;
+      try { result = await runImageBatch({ outputFiles, state, save, ops: {
+        requireSingleReply: false, skipFailed:true,
+        recover:async index=>{
+          state.conversationUrls=[...new Set([...(state.conversationUrls||[]),state.url].filter(isPersistedConversationUrl))];
+          emit('progress',{text:'当前生成失败，正在原标签页新建会话，从编号 '+(index+1)+' 继续'});
+          await openNewChat(session.page,baseUrl,{tracePath});
+          state.url=session.page.url();state.seen=[];delete state.window;await save(state);
+        },
         onRetry:async entry=>{emit('progress',{text:'第 '+entry.number+' 张失败，正在自动重试 '+entry.attempt+'/2（'+(entry.phase==='download'?'重新下载，不重新生图':'仅重做当前图片')+'）：'+entry.reason});await writeTrace(tracePath,'image:auto-retry',entry);await session.page.waitForTimeout(5000);},
         open: async value => {
           const existing = value.url || payload.conversationUrl;
@@ -1558,6 +1567,8 @@ async function runBrowserTask(payload) {
           await submitWindow(done);
         }
       }});
+      } catch(error){await fs.writeFile(path.join(path.dirname(outputFiles[0]),'交付报告.md'),deliveryReport(state,outputFiles.length,error.message),'utf8');throw error;}
+      if(state.failed?.length)throw new Error('部分完成：已交付 '+state.downloaded.length+'/'+outputFiles.length+' 张；失败编号 '+state.failed.map(f=>f.number).join('、')+'，详见交付报告');
       emit('result', {...result,downloadMethod:'same-conversation-batch',tracePath}); return;
     }
     if (payload.resumeImageUrl) {

@@ -25,3 +25,9 @@ test('third failure stops at two retries; persisted budget does not reset',async
 test('unknown timeout never resubmits a potentially running image',async()=>{let sends=0;await assert.rejects(runImageBatch({outputFiles:['1'],state:{submitted:true},save:async()=>{},ops:{open:async()=>{},collect:async()=>{throw Error('timeout');},continue:async()=>sends++}}),/timeout/);assert.equal(sends,0);});
 test('download failure retries same candidate twice without generation',async()=>{let downloads=0,sends=0;const state={submitted:true};await runImageBatch({outputFiles:['1'],state,save:async()=>{},ops:{open:async()=>{},collect:async()=>[{src:'one'}],download:async()=>{if(++downloads<3)throw Error('network');return 'ok';},continue:async()=>sends++}});assert.equal(downloads,3);assert.equal(sends,0);assert.equal(state.retries['1'],2);});
 test('empty or rejected replies permit exactly two additional submissions',async()=>{let sends=0;const state={submitted:true};await assert.rejects(runImageBatch({outputFiles:['1'],state,save:async()=>{},ops:{open:async()=>{},collect:async()=>[],continue:async()=>sends++}}),/用完2次/);assert.equal(sends,2);});
+
+test('failed image exhausts retries in new chats then skips to remaining image and preserves delivered files',async()=>{
+ const state={submitted:true,downloaded:[{path:'1',src:'old',hash:'h1'}],seen:['old']};let current=1;const recovered=[],sent=[];
+ const result=await runImageBatch({outputFiles:['1','2','3'],state,save:async()=>{},ops:{skipFailed:true,singleImagePerSubmission:true,open:async()=>{},collect:async()=>{if(current===1)throw Object.assign(Error('image generation failed'),{code:'IMAGE_GENERATION_FAILED'});return [{src:'three'}];},download:async()=> 'h3',recover:async i=>recovered.push(i),continue:async i=>{current=i;sent.push(i);}}});
+ assert.deepEqual(sent,[1,1,2]);assert.deepEqual(recovered,[1,1,2]);assert.deepEqual(result.outputFilePaths,['1','3']);assert.equal(result.failed[0].number,2);
+});

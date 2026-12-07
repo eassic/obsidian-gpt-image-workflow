@@ -322,7 +322,7 @@ module.exports = class GptWebBatchImages extends Plugin {
             debugPort: 9333, profileDir: this.profile(), enforceDedicatedHiddenBrowser: false },
           tracePath: path.join(taskFolder, `${mode}-trace.jsonl`), outputFiles: [], ...extra,
         } });
-        if (message.type === 'progress') { if(message.copySubmitted){job.copySubmissionPending=true;void this.persist();} if(message.copyPending){if(job.kind==='text')job.pendingCopyUrl=message.conversationUrl;else job.resumeCopyUrl=message.conversationUrl;void this.persist();} const key = message.text || message.phase; if (key && key !== lastProgress) { lastProgress = key; armTimeout(); } if (message.conversationUrl) job.conversationUrls = [...new Set([...(job.conversationUrls || []),message.conversationUrl])]; job.phase = (mode === 'image' && !extra.batchMode ? '第 ' + ((job.imageStageIndex || 0) + 1) + '/' + job.options.count + ' 张 · ' : '') + (message.text || message.phase); this.refreshQueue(); }
+        if (message.type === 'progress') { if(message.delivered){job.imagePaths ||= [];job.imageHashes ||= [];for(const d of message.delivered){if(d.index>=0){job.imagePaths[d.index]=d.path;job.imageHashes[d.index]=d.hash;}}void this.persist();} if(message.copySubmitted){job.copySubmissionPending=true;void this.persist();} if(message.copyPending){if(job.kind==='text')job.pendingCopyUrl=message.conversationUrl;else job.resumeCopyUrl=message.conversationUrl;void this.persist();} const key = message.text || message.phase; if (key && key !== lastProgress) { lastProgress = key; armTimeout(); } if (message.conversationUrl) job.conversationUrls = [...new Set([...(job.conversationUrls || []),message.conversationUrl])]; job.phase = (mode === 'image' && !extra.batchMode ? '第 ' + ((job.imageStageIndex || 0) + 1) + '/' + job.options.count + ' 张 · ' : '') + (message.text || message.phase); this.refreshQueue(); }
         if (message.type === 'error') finish(new Error(message.error));
         if (message.type === 'result') finish(null, message);
       });
@@ -385,7 +385,7 @@ module.exports = class GptWebBatchImages extends Plugin {
       const pending = items.map((_,index)=>index).filter(index=>!job.imagePaths[index]);
       if (pending.length) {
         const pendingPrompt = imagePrompt;
-        const result = await this.runWorker(job, 'image', { batchMode:true, imageTasks, aspectRatio:job.options.aspectRatio,tableSchema:job.options.tableSchema,tableMinRows:job.options.tableMinRows,tableMaxRows:job.options.tableMaxRows, imagePrompt:pendingPrompt, outputFiles:outputs, referenceFiles:job.references, conversationUrl:job.copyConversationUrl, referencesAlreadyInConversation:job.copyReferencesUploaded }, absolute);
+        const result = await this.runWorker(job, 'image', { batchMode:true, finalOutputFolder:imageFolder, stripMetadata:job.options.stripMetadata, imageTasks, aspectRatio:job.options.aspectRatio,tableSchema:job.options.tableSchema,tableMinRows:job.options.tableMinRows,tableMaxRows:job.options.tableMaxRows, imagePrompt:pendingPrompt, outputFiles:outputs, referenceFiles:job.references, conversationUrl:job.copyConversationUrl, referencesAlreadyInConversation:job.copyReferencesUploaded }, absolute);
         if (result.conversationUrl) job.conversationUrls = [...new Set([...(job.conversationUrls || []),result.conversationUrl])];
         if (result.outputFilePaths?.length !== items.length) throw new Error('下载数量不符，保留会话以便继续');
         await this.persist();
@@ -421,6 +421,7 @@ module.exports = class GptWebBatchImages extends Plugin {
       job.status = 'succeeded'; job.phase = `已保存 ${outputs.length} 张图片`; new Notice(`${job.title}：生成完成`);
     } catch (error) {
       job.status = 'failed'; job.technicalError = error.message;
+      if(job.kind!=='text'&&job.outputPath){try{const checkpoint=JSON.parse(await fs.readFile(path.join(job.outputPath,'batch-state.json'),'utf8'));job.imagePaths ||= [];job.imageHashes ||= [];for(const d of checkpoint.downloaded||[]){const match=path.basename(d.path).match(/^image-(\d+)\.png$/);if(match&&d.finalHash){const index=Number(match[1])-1;job.imagePaths[index]=d.finalPath;job.imageHashes[index]=d.finalHash;}}await fs.copyFile(path.join(job.outputPath,'交付报告.md'),path.join(job.outputPath,'结果.md'));await this.saveImageAssetIndexes(job);}catch(reportError){job.deliveryReportError=reportError.message;}}
       job.error = /填写ChatGPT当前输入框失败|locator\.fill/.test(error.message) ? '提示词填写未确认，任务已暂停；保留当前网页和断点，未重复发送。详细原因已记录在任务日志。' : String(error.message).replace(/\u001b\[[0-9;]*m/g,''); this.paused = true;
       if (!job.removed) new Notice(`${job.kind==='text'?'文案生成':'生图'}失败，队列已暂停：${error.message}`, 12000);
     } finally {
