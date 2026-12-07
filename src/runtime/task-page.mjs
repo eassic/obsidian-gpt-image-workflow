@@ -1,15 +1,17 @@
+const isGpt = page => !page.isClosed() && /^https:\/\/(?:www\.)?chatgpt\.com(?:\/|$)/i.test(page.url());
 export async function acquireTaskPage(currentPage, taskId, create = true) {
-  const context=currentPage.context(), tag='gpt-web-batch-images:'+taskId;
-  for(const page of context.pages())if(await page.evaluate(()=>window.name).catch(()=>null)===tag)return page;
-  if(!create)return currentPage;
-  const root=await context.browser().newBrowserCDPSession();
-  const probe=await context.newCDPSession(currentPage);const info=await probe.send('Target.getTargetInfo');await probe.detach();
-  const options={url:'about:blank',background:true};if(info.targetInfo.browserContextId)options.browserContextId=info.targetInfo.browserContextId;
-  const {targetId}=await root.send('Target.createTarget',options);await root.detach();
-  const started=Date.now();
-  while(Date.now()-started<15000){for(const page of context.pages()){
-    const cdp=await context.newCDPSession(page);const info=await cdp.send('Target.getTargetInfo');await cdp.detach();
-    if(info.targetInfo.targetId===targetId){await page.evaluate(name=>window.name=name,tag);return page;}
-  }await new Promise(resolve=>setTimeout(resolve,100));}
-  throw new Error('未能建立本任务后台标签页，保留任务断点');
+  const context = currentPage.context(), tag = 'gpt-web-batch-images:' + taskId;
+  const pages = context.browser()?.contexts().flatMap(c => c.pages()) || context.pages();
+  const candidates = pages.filter(isGpt);
+  // A task ID identifies the conversation checkpoint, not a requirement for a new tab.
+  let selected;
+  for (const page of candidates) {
+    if (await page.evaluate(() => window.name).catch(() => null) === tag) { selected = page; break; }
+  }
+  selected ||= candidates.includes(currentPage) ? currentPage : candidates[0];
+  if (!selected && !create) return currentPage;
+  if (!selected && !currentPage.isClosed() && currentPage.url() === 'about:blank') selected = currentPage;
+  if (!selected) selected = await context.newPage();
+  if (create) await selected.evaluate(name => window.name = name, tag);
+  return selected;
 }
