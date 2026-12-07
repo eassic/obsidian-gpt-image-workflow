@@ -1,0 +1,6 @@
+import {test} from 'node:test';import assert from 'node:assert/strict';import {JSDOM} from 'jsdom';import {readCurrentImageFailure} from '../src/runtime/image-failure.mjs';
+function read(html){const dom=new JSDOM(html,{runScripts:'outside-only'});dom.window.HTMLElement.prototype.getBoundingClientRect=()=>({width:100,height:30});return dom.window.eval('('+readCurrentImageFailure.toString()+')()');}
+test('old failed reply is ignored after a new user submission',()=>{assert.equal(read('<div data-message-author-role="user">old</div><div data-message-author-role="assistant">image generation failed</div><div data-message-author-role="user">new</div><div data-message-author-role="assistant">working</div>'),'');});
+test('current failure recognized, quota is blocked not retried',()=>{assert.match(read('<div data-message-author-role="user">new</div><div data-message-author-role="assistant">image generation failed</div>'),/generation failed/);assert.match(read('<div data-message-author-role="user">new</div><div data-message-author-role="assistant">usage limit reached</div>'),/^BLOCKED:/);});
+
+test("modern user turn excludes old failures",()=>{assert.equal(read('<div data-chatgpt-assistant-response>image generation failed</div><div data-conversation-role="user">new request</div>'),"");});

@@ -1,3 +1,4 @@
+import {readCurrentImageFailure} from './image-failure.mjs';
 import {designAnalysisPrompt,parseDesignAnalysis,designInstruction} from './reference-design.mjs';
 import {readImagePng} from './image-download.mjs';
 import {fileURLToPath} from 'node:url';
@@ -1478,7 +1479,7 @@ async function runBrowserTask(payload) {
         state.seen=[...new Set([...(state.seen||[]),...(await getGeneratedImageSources(session.page)).map(i=>i.src)])];
         const window=imageWindow(payload,done);
         if(window.tasks.length!==1||window.referenceFiles.length>1)throw new Error('逐张执行约束失败：每条消息只能包含1份任务及最多1张参考图');
-        if(!state.window||state.window.start!==done||state.window.confirmed)state.window={start:done,referencesAttached:false};
+        if(!state.window||state.window.start!==done||state.window.confirmed)state.window={start:done,referencesAttached:false,design:(state.designPlans||[]).find(p=>p.number===done+1)};
         await save(state);
         if(!state.window.referencesAttached && !state.window.analysisStarted){
           await attachInputFiles(session.page,window.referenceFiles.map(value=>({type:'local_path',value})),{inputKind:'image',tracePath});
@@ -1520,6 +1521,7 @@ async function runBrowserTask(payload) {
       };
       const result = await runImageBatch({ outputFiles, state, save, ops: {
         requireSingleReply: false,
+        onRetry:async entry=>{emit('progress',{text:'第 '+entry.number+' 张失败，正在自动重试 '+entry.attempt+'/2（'+(entry.phase==='download'?'重新下载，不重新生图':'仅重做当前图片')+'）：'+entry.reason});await writeTrace(tracePath,'image:auto-retry',entry);await session.page.waitForTimeout(5000);},
         open: async value => {
           const existing = value.url || payload.conversationUrl;
           if (existing) { if (!/^https:\/\/chatgpt\.com\/c\/[a-f0-9-]{36}$/i.test(existing)) throw new Error('无效会话链接'); if (session.page.url() !== existing) await gotoWithSingleRetry(session.page, existing);  await waitForComposer(session.page); await session.page.evaluate(name=>window.name=name,'gpt-web-batch-images:'+payload.taskId); }
@@ -1533,7 +1535,7 @@ async function runBrowserTask(payload) {
         singleImagePerSubmission:true,
         collect: async remaining => collectCompletedReply({
           timeoutMs:Math.max(420000,remaining*120000),seen:state.seen || [],
-          readState:async()=>{await ensureNoVisibleWorkflowErrors(session.page);return session.page.evaluate(readComposerState);},
+          readState:async()=>{const response=await session.page.evaluate(readComposerState);if((response.responseComplete||response.status==='idle')&&!response.hasDraft){const failure=await session.page.evaluate(readCurrentImageFailure);if(failure){const error=new Error(failure);if(!failure.startsWith('BLOCKED:'))error.code='IMAGE_GENERATION_FAILED';throw error;}}return response;},
           readImages:async()=>(await getGeneratedImageSources(session.page)).filter(i=>matchesAspect(i,payload.aspectRatio)),wait:ms=>session.page.waitForTimeout(ms),
           onProgress:async(response,fresh,waitedMs)=>{
             const detected=Math.min(outputFiles.length,state.downloaded.length+fresh.length);

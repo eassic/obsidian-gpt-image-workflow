@@ -1,31 +1,45 @@
-// One task owns one image conversation; continuations never create another chat.
+// One task owns one image conversation; completed downloads never regenerate.
+export const MAX_IMAGE_RETRIES = 2;
 export async function runImageBatch({ outputFiles, state, ops, save }) {
-  state.downloaded ||= [];
-  state.seen ||= [];
+  state.downloaded ||= []; state.seen ||= []; state.retries ||= {};
+  const reserveRetry = async (error, phase) => {
+    const number=state.downloaded.length+1, key=String(number);
+    if((state.retries[key]||0)>=MAX_IMAGE_RETRIES)throw new Error('第 '+number+' 张失败，已用完2次自动重试；保留会话和已下载图片。原因：'+error.message);
+    state.retries[key]=(state.retries[key]||0)+1;
+    state.retryHistory ||= [];
+    const entry={number,attempt:state.retries[key],phase,reason:error.message,at:new Date().toISOString()};
+    state.retryHistory.push(entry); await save(state); await ops.onRetry?.(entry);
+  };
   await ops.open(state);
   if (!state.submitted) { if (!state.submissionStarted) await ops.submitInitial(); state.submitted = true; state.url = await ops.url(); await save(state); }
-  let rounds = 0;
   while (state.downloaded.length < outputFiles.length) {
     const beforeCount = state.downloaded.length;
-    const images = await ops.collect(outputFiles.length - state.downloaded.length);
+    let images;
+    try { images=await ops.collect(outputFiles.length-state.downloaded.length); }
+    catch(error){
+      // Only a confirmed failed response can be regenerated. Unknown/timeouts may still be running.
+      if(error.code!=='IMAGE_GENERATION_FAILED')throw error;
+      await reserveRetry(error,'generation');
+      await ops.continue(state.downloaded.length,outputFiles.length); await save(state); continue;
+    }
     for (const image of images) {
       if (state.seen.includes(image.src)) continue;
-      state.seen.push(image.src);
       const index = state.downloaded.length;
       if (index >= outputFiles.length) break;
-      const hash = await ops.download(image, outputFiles[index]);
-      if(!hash){await save(state);continue;}
-      if (state.downloaded.some(item => item.hash === hash)) { await save(state); continue; }
-      state.downloaded.push({ path: outputFiles[index], hash, src: image.src });
-      await save(state);
-      if (ops.singleImagePerSubmission) break; // One accepted download completes this submission before advancing.
+      let hash;
+      for(;;){
+        try { hash=await ops.download(image,outputFiles[index]); break; }
+        catch(error){ await reserveRetry(error,'download'); }
+      }
+      state.seen.push(image.src);
+      if(!hash || state.downloaded.some(item=>item.hash===hash)){await save(state);continue;}
+      state.downloaded.push({path:outputFiles[index],hash,src:image.src}); await save(state);
+      if(ops.singleImagePerSubmission)break;
     }
-    if (state.downloaded.length === outputFiles.length) break;
-    if (ops.requireSingleReply) throw new Error('本次回复仅生成 '+state.downloaded.length+'/'+outputFiles.length+' 张独立图片，已保留会话及下载断点，未误报整批完成');
-    if (++rounds > outputFiles.length + 1) throw new Error('原会话补图次数已达上限，保留会话及已下载文件');
-    if(ops.singleImagePerSubmission && state.downloaded.length===beforeCount){state.retries ||= {};const key=String(beforeCount+1);state.retries[key]=(state.retries[key]||0)+1;await save(state);if(state.retries[key]>1)throw new Error('第 '+key+' 张连续校验未通过，已停止自动重做；保留图片与校验报告，请检查后手动重试');}
-    await ops.continue(state.downloaded.length, outputFiles.length);
-    await save(state);
+    if(state.downloaded.length===outputFiles.length)break;
+    if(ops.requireSingleReply)throw new Error('本次回复仅生成 '+state.downloaded.length+'/'+outputFiles.length+' 张独立图片，已保留会话及下载断点，未误报整批完成');
+    if(state.downloaded.length===beforeCount)await reserveRetry(new Error('回复结束但没有取得通过核验的新图片'),'generation');
+    await ops.continue(state.downloaded.length,outputFiles.length); await save(state);
   }
-  return { outputFilePaths: state.downloaded.map(item => item.path), conversationUrl: state.url };
+  return {outputFilePaths:state.downloaded.map(item=>item.path),conversationUrl:state.url};
 }
