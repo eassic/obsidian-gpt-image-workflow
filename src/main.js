@@ -21,6 +21,11 @@ const { fields: databaseFields, readFields, renderNote, renderDatabase, applyLiv
 
 module.exports = class GptWebBatchImages extends Plugin {
   async onload() {
+    const style = document.createElement("style");
+    style.id = "gpt-web-batch-images-dashboard-style";
+    style.textContent = typeof __GPT_DASHBOARD_CSS__ === "string" ? __GPT_DASHBOARD_CSS__ : "";
+    document.head.appendChild(style);
+    this.register(() => style.remove());
     this.state = { options: { ...defaults }, templates: [], schedules: [], queue: [],
       chromePath: 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe', ...await this.loadData() };
     delete this.state.nodePath;

@@ -9,6 +9,7 @@ const output = path.join(root, 'dist', 'gpt-web-batch-images');
   }
   await fs.mkdir(output, { recursive: true });
   await esbuild.build({ entryPoints: [path.join(root, 'src/main.js')], bundle: true,
+    define: { __GPT_DASHBOARD_CSS__: JSON.stringify(await fs.readFile(path.join(root, 'styles.css'), 'utf8')) },
     platform: 'node', external: ['obsidian', 'electron', '@electron/remote'], outfile: path.join(output, 'main.js') });
   for (const name of ['manifest.json', 'styles.css', 'README.md', 'NOTICE.md']) {
     await fs.copyFile(path.join(root, name), path.join(output, name));
