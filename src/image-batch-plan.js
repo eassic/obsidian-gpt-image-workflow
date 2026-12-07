@@ -7,11 +7,11 @@ function createImageTasks(options, items, references) {
       referencePaths = [references[index % references.length]];
     }
     const renderItem = referencePaths.length && options.countMode !== "source-minus-template" && options.referenceRoleMode !== "template-and-style-source" ? { ...item, imagePrompt: [
-      "当前参考图是本张视觉设计的唯一依据，历史生成图不是模板。这是一张重新设计的独立图片，不是上一张的换色或改字版本。",
-      "先观察当前附件的五项版式特征：标题对齐与字形、副标题容器形状、画布底纹与外框、表头和网格线、行底纹与强调方式；直接在本张成品中体现这些特征，不要输出分析文字。不得把它们统一改造成胶囊副标题、渐变表头、灰色斑马纹加底部波浪的固定组合。",
-      "只有当前参考图本身出现的装饰才可借鉴；当前图没有波浪、胶囊、卡片或阴影时，不得从上一张继承。保留当前图的布局差异，而不只是提取配色。",
-      "固定字段、行数、新正文、安全留白和禁用内容优先于旧参考图；适配表格列数但不把整张画面的标题和背景重置为统一模板。参考图旧文字与旧数据全部替换。",
-      "不要使用文案策划阶段未观察参考图时给出的任何配色或布局。当前图的标题字形、底色、外框和网格才是视觉依据；新正文在下方逐字提供。",
+      "当前唯一参考图只提供设计灵感，不是需要复刻的模板。忽略历史参考图和历史成品；每张都要重新设计，不是上一张的换色或改字版本。",
+      "先理解当前参考图的标题对齐与字形、副标题容器形状、背景与外框、表头网格和行底纹；只借鉴其中1到2项抽象设计思路，不复制具体底纹、装饰位置或整套构图。不要输出分析文字，直接生成图片。",
+      "原创改造为硬性要求：在参考图基础上重新设计背景样式和主辅配色；另外从标题排版、副标题形状、外框装饰、表头行底纹中至少重设计两项。保持与该参考图的设计关联，但一眼能看出是新的设计，不能仅更换颜色或文字。",
+      "允许新增适合当前内容的几何、点阵、细线或简洁渐变元素，重新组织位置、密度和留白。不要整批统一为胶囊副标题、灰白条纹表格、底部波浪，也不要挪用其他编号的视觉骨架。",
+      "固定字段、行数、新正文、安全留白和禁用内容优先。参考图旧标题、旧文字与旧数据全部替换。不要使用文案策划阶段未观察参考图时预设的配色或布局；在本次生图时结合当前参考图原创设计。",
     ].join("\n") } : item;
     return { number: index + 1, title: item.title, exactText: item.exactText, referencePaths: referencePaths.filter(Boolean), prompt: buildImagePrompt({ ...options, count: 1, visualSeed: (Number(options.visualSeed) || 0) + index }, [renderItem], referencePaths.length).replace("【图片 1】", "【图片 " + (index + 1) + "】") };
   });

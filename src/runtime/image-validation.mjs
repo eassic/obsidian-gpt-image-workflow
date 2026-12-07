@@ -15,7 +15,7 @@ export async function recognizeImage(file, script) {
 const clean = (value) => String(value || "").normalize("NFKC").replace(/\s/g, "");
 export function assessTableImage(ocr, task, options) {
   const text = clean(ocr.text), reasons = [];
-  if ((text.match(/公司转让/g) || []).length > 1 || (text.match(/序号/g) || []).length > 1) reasons.push("检测到多份表格或多个公司转让标题，疑似拼图");
+  if ((text.match(/公司(?:转让|资源表)/g) || []).length > 1 || (text.match(/序号/g) || []).length > 1) reasons.push("检测到多份表格或多个公司资源表标题，疑似拼图");
   if (/可随时变更|随时变更|资料齐全|可迁出/.test(text)) reasons.push("仍有底部优势说明");
   if(/示例|样例|演示/.test(text)) reasons.push("成品出现示例类禁用词");
   const title = clean(task.title).replace(/类/g, "");
