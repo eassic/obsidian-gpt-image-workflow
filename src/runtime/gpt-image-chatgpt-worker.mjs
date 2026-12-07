@@ -1,3 +1,4 @@
+import {designAnalysisPrompt,parseDesignAnalysis,designInstruction} from './reference-design.mjs';
 import {readImagePng} from './image-download.mjs';
 import {fileURLToPath} from 'node:url';
 import {matchesAspect,recognizeImage,assessTableImage} from './image-validation.mjs';
@@ -1479,12 +1480,41 @@ async function runBrowserTask(payload) {
         if(window.tasks.length!==1||window.referenceFiles.length>1)throw new Error('逐张执行约束失败：每条消息只能包含1份任务及最多1张参考图');
         if(!state.window||state.window.start!==done||state.window.confirmed)state.window={start:done,referencesAttached:false};
         await save(state);
-        if(!state.window.referencesAttached){
+        if(!state.window.referencesAttached && !state.window.analysisStarted){
+          await attachInputFiles(session.page,window.referenceFiles.map(value=>({type:'local_path',value})),{inputKind:'image',tracePath});
+          state.window.referencesAttached=true;await save(state);
+        }
+        if(window.referenceFiles.length && !state.window.design) {
+          const number=window.tasks[0].number;
+          emit('progress',{text:'正在识别第 '+number+' 张参考图并制定专属设计方案'});
+          const waitOptions={tracePath,heartbeatEvent:'design:wait-heartbeat'};
+          if(!state.window.analysisStarted){
+            const previous=state.designPlans||[];
+            const analysisPrompt=designAnalysisPrompt(window.tasks[0],previous);
+            state.window.analysisStarted=true;
+            state.window.beforeAnalysisCount=await countAssistantTurns(session.page);
+            state.window.previousAnalysisText=await readLatestAssistantMessage(session.page);
+            await save(state);
+            await fs.writeFile(path.join(path.dirname(outputFiles[0]),'reference-design-'+number+'-prompt.txt'),analysisPrompt,'utf8');
+            await sendComposerMessage(session.page,analysisPrompt,{tracePrefix:'reference-design',onTrace:(event,data)=>writeTrace(tracePath,event,data)});
+            state.window.referencesAttached=false;state.url=session.page.url();await save(state);
+          }
+          waitOptions.previousText=state.window.previousAnalysisText;
+          await waitForAssistantTurn(session.page,state.window.beforeAnalysisCount,480000,waitOptions);
+          await waitForGenerationIdle(session.page,480000,waitOptions);
+          const text=await waitForLatestAssistantJson(session.page,480000,waitOptions);
+          const design=parseDesignAnalysis(text,number);
+          state.window.design=design;state.designPlans=[...(state.designPlans||[]).filter(p=>p.number!==number),design];
+          await fs.writeFile(path.join(path.dirname(outputFiles[0]),'reference-design-'+number+'.json'),JSON.stringify(design,null,2),'utf8');
+          await save(state);
+        }
+        if(window.referenceFiles.length && !state.window.referencesAttached){
           await attachInputFiles(session.page,window.referenceFiles.map(value=>({type:'local_path',value})),{inputKind:'image',tracePath});
           state.window.referencesAttached=true;await save(state);
         }
         await writeTrace(tracePath,'batch:window-plan',{numbers:window.tasks.map(t=>t.number),references:window.referenceFiles,count:window.tasks.length});
-        const prompt=buildImageGenerationSubmissionPrompt({prompt:window.prompt,imageCount:window.tasks.length,attachedReferenceImageCount:window.referenceFiles.length,attachedPromptFileCount:0,referenceRoleMode:payload.referenceRoleMode});
+        const prompt=buildImageGenerationSubmissionPrompt({prompt:window.prompt+(state.window.design?designInstruction(state.window.design):''),imageCount:window.tasks.length,attachedReferenceImageCount:window.referenceFiles.length,attachedPromptFileCount:0,referenceRoleMode:payload.referenceRoleMode});
+        await fs.writeFile(path.join(path.dirname(outputFiles[0]),'image-round-'+String(done+1).padStart(2,'0')+'-submitted.txt'),prompt,'utf8');
         await sendComposerMessage(session.page,prompt,{tracePrefix:'batch-window',onTrace:(event,data)=>writeTrace(tracePath,event,data)});
         state.window.confirmed=true;await save(state);
       };
