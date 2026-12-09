@@ -39,6 +39,7 @@ function applyLiveFields(options, properties) {
   next.tableSchema = properties['表格结构'] === '深圳资源9列' ? 'shenzhen-resource-9' : undefined;
   const rows=String(properties['表格数据行数']||'').match(/(\d+)\D+(\d+)/);
   next.tableMinRows=rows?Number(rows[1]):15;next.tableMaxRows=rows?Number(rows[2]):20;next.omitTableFooter=properties['底部说明']==='不显示'||next.tableSchema==='shenzhen-resource-9';
+  next.templateMinRows=next.tableMinRows;next.templateMaxRows=next.tableMaxRows;
   next.requireConcreteTableData = properties['数据生成方式'] === '按规则组合具体数据';
   if (Object.prototype.hasOwnProperty.call(properties, '参考图片方向')) next.imageTemplate = String(properties['参考图片方向'] || '');
   const ratio = String(properties['图片比例'] || '').match(/\d+(?:\.\d+)?\s*:\s*\d+/)?.[0];

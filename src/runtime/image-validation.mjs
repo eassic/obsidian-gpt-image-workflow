@@ -22,7 +22,15 @@ export function assessTableImage(ocr, task, options) {
   if (title && !text.replace(/类/g, "").includes(title)) reasons.push("标题与当前编号文案不符");
   const serial = new Set((ocr.words || []).filter((w) => w.x < ocr.width * 0.15 && w.y > ocr.height * 0.18).map((w) => clean(w.text).replace(/[O]/g, "0").replace(/[Il]/g, "1")).filter((t) => /^\d{1,2}$/.test(t)).map(Number).filter((n) => n >= 1 && n <= (options.tableMaxRows || 20)));
   if (serial.size < (options.tableMinRows || 18)) reasons.push("未识别到足够的资源行序号：" + serial.size);
-  const industries = [...new Set(task.exactText.split(/\r?\n/).map((l) => l.replace(/^[|｜]|[|｜]$/g, "").split(/[|｜\t]/).map(clean)).filter((c) => c.length === 9 && /^\d+$/.test(c[0])).map((c) => c[2]))];
+  const lines=task.exactText.split(/\r?\n/).map(l=>l.replace(/^[|｜]|[|｜]$/g,'').split(/[|｜\t]/).map(clean));
+  const header=lines.find(c=>c[0]==='序号');
+  const industryIndex=header?header.indexOf('行业方向'):2;
+  if(options.tableMinColumns && header) {
+    const all=['序号','区域','行业方向','成立年限','纳税人类型','票据情况','银行情况','异常记录','区间'];
+    if(header.some(h=>!text.includes(h)))reasons.push('成品缺少本次正文要求的表头');
+    if(all.filter(h=>text.includes(h)).length>options.tableMaxColumns)reasons.push('成品列数超过附加提示词要求');
+  }
+  const industries = [...new Set(task.exactText.split(/\r?\n/).map((l) => l.replace(/^[|｜]|[|｜]$/g, "").split(/[|｜\t]/).map(clean)).filter((c) => c.length >= (options.tableMinColumns || 9) && c.length <= (options.tableMaxColumns || 9) && /^\d+$/.test(c[0])).map((c) => c[industryIndex]))];
   const score = industries.length ? industries.filter((s) => text.includes(s)).length / industries.length : 0;
   if (score < 0.55) reasons.push("行业数据与该图独立文案匹配不足：" + Math.round(score * 100) + "%");
   return { valid: !reasons.length, reasons, serialRows: serial.size, industryMatch: score };

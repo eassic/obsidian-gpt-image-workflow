@@ -3,7 +3,7 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
 const { randomUUID, createHash } = require('node:crypto');
-const { defaults, normalizeOptions, buildCopyPrompt, parseCopyItems, stripPngMetadata, scheduleDue, resolveOutputFolder, taskFolderName, imageFileStem } = require('./workflow');
+const { effectiveOptions, defaults, normalizeOptions, buildCopyPrompt, parseCopyItems, stripPngMetadata, scheduleDue, resolveOutputFolder, taskFolderName, imageFileStem } = require('./workflow');
 const { selectReferences } = require('./reference-selection');
 const {remapReferences}=require('./workflow-references');
 const {createImageTasks,planImageRounds}=require('./image-batch-plan');
@@ -190,7 +190,7 @@ module.exports = class GptWebBatchImages extends Plugin {
     }
     options.notePaths = resolvedPaths;
     if (workflowProperties.length === 1) {options=applyLiveFields(options,workflowProperties[0]);if(this.state.projectLayoutEnabled&&options.projectRoot!==raw.projectRoot)options.outputFolder=this.state.projectOutputFolders?.[options.projectRoot]||this.projectStorage(options.projectRoot).imageResults;}
-    return options;
+    return effectiveOptions(options);
   }
   async selectTemplate(id) {
     const template = this.state.templates.find(template => template.id === id);
@@ -385,7 +385,7 @@ module.exports = class GptWebBatchImages extends Plugin {
       const pending = items.map((_,index)=>index).filter(index=>!job.imagePaths[index]);
       if (pending.length) {
         const pendingPrompt = imagePrompt;
-        const result = await this.runWorker(job, 'image', { batchMode:true, finalOutputFolder:imageFolder, stripMetadata:job.options.stripMetadata, imageTasks, aspectRatio:job.options.aspectRatio,tableSchema:job.options.tableSchema,tableMinRows:job.options.tableMinRows,tableMaxRows:job.options.tableMaxRows, imagePrompt:pendingPrompt, outputFiles:outputs, referenceFiles:job.references, conversationUrl:job.copyConversationUrl, referencesAlreadyInConversation:job.copyReferencesUploaded }, absolute);
+        const result = await this.runWorker(job, 'image', { batchMode:true, finalOutputFolder:imageFolder, stripMetadata:job.options.stripMetadata, imageTasks, aspectRatio:job.options.aspectRatio,tableSchema:job.options.tableSchema,tableMinColumns:effectiveOptions(job.options).tableMinColumns,tableMaxColumns:effectiveOptions(job.options).tableMaxColumns,tableMinRows:job.options.tableMinRows,tableMaxRows:job.options.tableMaxRows, imagePrompt:pendingPrompt, outputFiles:outputs, referenceFiles:job.references, conversationUrl:job.copyConversationUrl, referencesAlreadyInConversation:job.copyReferencesUploaded }, absolute);
         if (result.conversationUrl) job.conversationUrls = [...new Set([...(job.conversationUrls || []),result.conversationUrl])];
         if (result.outputFilePaths?.length !== items.length) throw new Error('下载数量不符，保留会话以便继续');
         await this.persist();
@@ -526,9 +526,9 @@ class ImageView extends ItemView {
     this.action(actions, '打开 ChatGPT / 首次登录', () => plugin.login());
     this.action(actions, '打开输出目录', () => require('electron').shell.openPath(resolveOutputFolder(plugin.root(), normalizeOptions(options).outputFolder)));
 
-    if(options.projectRoot)el.createEl('small',{text:'所属项目：'+options.projectRoot.split('/').pop()});
+    el.createEl('label',{text:'选择提示词模板'});
     const templateRow = el.createDiv({ cls: 'gpt-web-actions gpt-template-row' });
-    const templates = templateRow.createEl('select'); templates.createEl('option', { text: '选择工作流模板', value: '' });
+    const templates = templateRow.createEl('select'); templates.createEl('option', { text: '选择提示词模板', value: '' });
     const templateGroups=new Map();state.templates.forEach(template=>{const project=template.options.projectRoot?.split('/').pop()||'未指定项目';let group=templateGroups.get(project);if(!group){group=templates.createEl('optgroup');group.setAttribute('label',project);templateGroups.set(project,group);}group.createEl('option',{text:template.name,value:template.id});});
     templates.value = state.selectedTemplateId || '';
     templates.onchange = async () => {
@@ -556,8 +556,9 @@ class ImageView extends ItemView {
       });
       else setting.addText(control => control.setValue(String(options[key] || '')).onChange(async value => { options[key] = value; if(key==='outputFolder'){state.preferredOutputFolder=value;if(state.projectLayoutEnabled){state.projectOutputFolders||={};state.projectOutputFolders[options.projectRoot||state.projectRoot]=value;}} await plugin.persist(); }));
     };
-    el=fold(ui.task,'项目与资产信息（可选）');field('资产标题', 'title'); field('项目 ID', 'projectId');el=ui.task;
-    const request = el.createEl('textarea', { placeholder: '输入本次任务要求，例如：按所选笔记生成 3 组小红书表格图文' });
+    el=fold(manage,'项目与资产信息（可选）');field('资产标题', 'title'); field('项目 ID', 'projectId');el=ui.task;
+    el.createEl('label', { text: '附加提示词' });
+    const request = el.createEl('textarea', { placeholder: '此处填写图片生成提示词，该提示词优先级高于提示词模板中的提示词，并最终根据提示词模板和附加提示词生成最终的提示词。' });
     request.value = options.prompt; request.onchange = async () => { options.prompt = request.value; await plugin.persist(); };
     el=fold(ui.task,`知识库笔记 · 已选 ${options.notePaths.length} 篇`);
     el.createEl('small', { text: '选中笔记的原文和属性会随本次任务发送给 ChatGPT，作为文案和生图提示词的依据。选择工作流模板会自动选中其规则笔记，通常无需另选；额外笔记用于补充数据或规则。' });
