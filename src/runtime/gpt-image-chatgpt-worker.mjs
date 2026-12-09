@@ -1506,6 +1506,7 @@ async function runBrowserTask(payload) {
           await waitForAssistantTurn(session.page,state.window.beforeAnalysisCount,480000,waitOptions);
           await waitForGenerationIdle(session.page,480000,waitOptions);
           const text=await waitForLatestAssistantJson(session.page,480000,waitOptions);
+          await fs.writeFile(path.join(path.dirname(outputFiles[0]),'reference-design-'+number+'-response.txt'),text,'utf8');
           const design=parseDesignAnalysis(text,number);
           state.window.design=design;state.designPlans=[...(state.designPlans||[]).filter(p=>p.number!==number),design];
           await fs.writeFile(path.join(path.dirname(outputFiles[0]),'reference-design-'+number+'.json'),JSON.stringify(design,null,2),'utf8');
@@ -1535,6 +1536,7 @@ async function runBrowserTask(payload) {
           const existing = value.url || payload.conversationUrl;
           if (existing) { if (!/^https:\/\/chatgpt\.com\/c\/[a-f0-9-]{36}$/i.test(existing)) throw new Error('无效会话链接'); if (session.page.url() !== existing) await gotoWithSingleRetry(session.page, existing);  await waitForComposer(session.page); await session.page.evaluate(name=>window.name=name,'gpt-web-batch-images:'+payload.taskId); }
           else await openNewChat(session.page, baseUrl, {tracePath});
+          if(value.submitted && value.window && !value.window.confirmed)await submitWindow(value.window.start);
         },
         url: async () => session.page.url(),
         submitInitial: async () => {
