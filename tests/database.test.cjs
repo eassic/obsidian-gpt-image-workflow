@@ -16,10 +16,11 @@ test('migrate all 6 records without losing original field text, including **, qu
 });
 
 test('database edits override stale prompt and ratio, while preserving other task options', () => {
-  const options = { imageTemplate: '旧提示词', aspectRatio: '3:4', count: 3 };
+  const options = { imageTemplate: '旧提示词', aspectRatio: '3:4', size: '', count: 3 };
   const latest = db.applyLiveFields(options, { 参考图片方向: '修改后的提示词', 图片比例: '比例16:9 分辨率1920*1080' });
   assert.equal(latest.imageTemplate, '修改后的提示词');
-  assert.equal(latest.aspectRatio, '16:9'); assert.equal(latest.size, '1920x1080'); assert.equal(latest.count, 3);
+  assert.equal(latest.aspectRatio, '16:9'); assert.equal(latest.size, ''); assert.equal(latest.count, 3);
+  assert.equal(db.applyLiveFields({ ...options, size: '1024x1024' }, { 图片比例: '比例16:9 分辨率1920*1080' }).size, '1024x1024');
   assert.equal(db.applyLiveFields(options, { 参考图片方向: '' }).imageTemplate, '');
 });
 

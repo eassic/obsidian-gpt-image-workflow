@@ -44,8 +44,6 @@ function applyLiveFields(options, properties) {
   if (Object.prototype.hasOwnProperty.call(properties, '参考图片方向')) next.imageTemplate = String(properties['参考图片方向'] || '');
   const ratio = String(properties['图片比例'] || '').match(/\d+(?:\.\d+)?\s*:\s*\d+/)?.[0];
   if (ratio) next.aspectRatio = ratio.replace(/\s/g, '');
-  const size = String(properties['图片比例'] || '').match(/(\d{3,5})\s*[*x×]\s*(\d{3,5})/i);
-  if (size) next.size = `${size[1]}x${size[2]}`;
   return next;
 }
 
