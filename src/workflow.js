@@ -23,7 +23,7 @@ function normalizeOptions(raw = {}) {
 function buildCopyPrompt(options, context) {
   return [
     options.copyTemplate || '你是图文策划。严格依据用户任务和所选笔记明确给出的业务规则、数据区间及组合方式，生成可直接渲染的图片文案和图片提示词。对于明确要求按区间或枚举组合数据的模板，按其规则填写具体数字，不要擅自改成待核实等占位内容。对于未授权组合、未提供的数据，不自行添加业务事实。',
-    options.tableSchema === 'shenzhen-resource-9' ? '本模板必须使用固定9列及固定顺序：序号｜区域｜行业方向｜成立年限｜纳税人类型｜票据情况｜银行情况｜异常记录｜区间。每张按指定行数生成完整数据，不含表头。序号从1连续编号。区域使用深圳各区；每格填写明确值，区间使用带W单位的数字范围。禁止改回公司名称、注册资金、转让价等旧5列，禁止增删或随机交换列。底部不放优势、卖点、标签、宣传短句或横幅，不预留优势区；将空间用于更多资源行。' : options.requireConcreteTableData ? '本次是按用户给定规则组合数据的资源表格模板。必须给每一行填写具体的地区、公司名称、年限、注册资金和转让价，价格遵守地区区间，注册资金使用模板枚举，年限有具体数字。禁止输出待核实、待确认、待补充、未知、待定、未提供、仅供参考、非已核验在售资源、行业类型示例等占位或声明。底部严格只放模板规定的2到3个优势短句。笔记中的来源、维护说明和数据性质说明不属于图片正文，不要渲染。' : '',
+    options.tableSchema === 'shenzhen-resource-9' ? '本模板必须使用固定9列及固定顺序：序号｜区域｜行业方向｜成立年限｜纳税人类型｜票据情况｜银行情况｜异常记录｜区间。每张按指定行数生成完整数据，不含表头。序号从1连续编号。区域使用深圳各区；每格填写明确值，区间金额低于10000时用完整整数、不带单位，例如3500-4000；达到10000可用W，例如1W-2W；跨万元写8000-1W。副标题始终用不带单位的完整数字。禁止改回公司名称、注册资金、转让价等旧5列，禁止增删或随机交换列。底部不放优势、卖点、标签、宣传短句或横幅，不预留优势区；将空间用于更多资源行。' : options.requireConcreteTableData ? '本次是按用户给定规则组合数据的资源表格模板。必须给每一行填写具体的地区、公司名称、年限、注册资金和转让价，价格遵守地区区间，注册资金使用模板枚举，年限有具体数字。禁止输出待核实、待确认、待补充、未知、待定、未提供、仅供参考、非已核验在售资源、行业类型示例等占位或声明。底部严格只放模板规定的2到3个优势短句。笔记中的来源、维护说明和数据性质说明不属于图片正文，不要渲染。' : '',
     options.tableSchema==='shenzhen-resource-9'?'每张资源表必须有'+(options.tableMinRows||15)+'到'+(options.tableMaxRows||20)+'行，优先使用上限行数。不同图片使用不同完整数据，不得重复整张表或大段复用其他图片的行。':'',
     options.generationMode && options.generationMode !== 'text-to-image' && options.countMode !== 'source-minus-template' ? '本阶段没有参考图，不要臆测视觉风格。图片提示词仅写文字清晰、完整字段、安全区等内容约束，不指定配色、标题字形、副标题容器、背景或装饰。生图阶段结合当前唯一附件重新设计这些视觉特征，不复刻附件。' : '每个图片提示词独立描述标题对齐与字形、副标题形状、背景与外框、表头网格、行底纹五个维度；不同编号至少三个非颜色维度不同，不能只换主色与标题。禁止每张都使用胶囊副标题加底部波浪的组合。有参考图时，这些策划仅为补充，实际版式以当前编号参考图为准，不要求整批同风格。保持文字清晰，禁止仿真拍摄。',
     options.tableSchema === 'shenzhen-resource-9' ? '本资源表标题统一使用“行业名＋公司资源表”，如科技公司资源表、贸易公司资源表。JSON标题和正文第一行一致，禁止继续使用“行业名＋公司转让”作为图片标题；副标题也不复述旧标题。' : '',
@@ -53,9 +53,9 @@ function parseCopyItems(text, count, options = {}) {
     if (options.tableSchema === 'shenzhen-resource-9') {
       if(/示例|样例|演示/.test(exactText))throw new Error('第 '+(index+1)+' 张正文含示例类禁用词');
       const validated=validateShenzhenResourceTable(exactText,index+1,options);
-      const price=Math.round(Math.min(...validated.map(r=>Number(r[8].match(/^(\d+(?:\.\d+)?)/)[1])))*10000);
+      const price=Math.round(Math.min(...validated.map(r=>priceRange(r[8])[0])));
       const lines=exactText.split(/\r?\n/);const header=lines.findIndex(l=>/^[|｜]?序号[|｜]/.test(l.trim()));
-      exactText=[lines[0],'深圳'+price+'起',...lines.slice(header)].join('\n');
+      exactText=[lines[0],'深圳'+price+'起',...lines.slice(header)].join('\n').replace(/(\d+(?:\.\d+)?)W/gi,(all,n)=>Number(n)<1?String(Math.round(Number(n)*10000)):all);
       const rows=validated.map(r=>r.slice(1).join('|'));
       if(tableRowsSeen.some(previous=>rows.filter(r=>previous.includes(r)).length>=Math.min(rows.length,previous.length)/2))throw new Error('第 '+(index+1)+' 张与前面的图片表格数据重复过多，停止生图');
       const priceOrder=rows.map(r=>r.split('|').at(-1));
@@ -87,6 +87,10 @@ function validateConcreteTable(text, index) {
   }
 }
 
+function priceRange(text) {
+  const m=String(text).match(/^(\d+(?:\.\d+)?)(W)?\s*[-~～—–至]\s*(\d+(?:\.\d+)?)(W)?$/i);
+  return m ? [Number(m[1])*(m[2]?10000:1),Number(m[3])*(m[4]?10000:1)] : null;
+}
 function validateShenzhenResourceTable(text, index, options = {}) {
   if (/待核实|待确认|待补充|未知|待定|未提供|仅供参考|非已核验|行业类型示例/.test(text)) throw new Error('第 '+index+' 张含占位文字');
   const columns=['序号','区域','行业方向','成立年限','纳税人类型','票据情况','银行情况','异常记录','区间'];
@@ -99,8 +103,8 @@ function validateShenzhenResourceTable(text, index, options = {}) {
     if(row.length!==9 || row.some(value=>!value) || row[0]!==String(i+1)) throw new Error('第 '+index+' 张第 '+(i+1)+' 行列数、内容或序号不正确');
     if(!['福田','罗湖','南山','宝安','龙岗','龙华','光明','坪山','盐田','大鹏'].includes(row[1])) throw new Error('第 '+index+' 张区域须使用深圳各区');
     const age=row[3].match(/^(\d+)(?:[-~～—–至](\d+))?年$/);
-    const range=row[8].match(/^(\d+(?:\.\d+)?)W\s*[-~～—–至]\s*(\d+(?:\.\d+)?)W$/i);
-    if(!age || Number(age[1])<=0 || age[2]&&Number(age[2])<Number(age[1]) || !range || Number(range[1])<=0 || Number(range[2])<Number(range[1])) throw new Error('第 '+index+' 张年限或W金额区间不正确');
+    const range=priceRange(row[8]);
+    if(!age || Number(age[1])<=0 || age[2]&&Number(age[2])<Number(age[1]) || !range || range[0]<=0 || range[1]<range[0]) throw new Error('第 '+index+' 张年限或金额区间不正确');
     if(!['小规模','一般纳税人'].includes(row[4]) || !['0申报','未开票','少量普票','零星开票'].includes(row[5]) || !['基本户已开无流水','基本户未开'].includes(row[6]) || row[7]!=='正常无异常') throw new Error('第 '+index+' 张纳税、票据、银行或异常字段不符合模板');
   });return rows;
 }
