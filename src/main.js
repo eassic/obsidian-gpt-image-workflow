@@ -558,7 +558,8 @@ class ImageView extends ItemView {
     };
     el=fold(manage,'项目与资产信息（可选）');field('资产标题', 'title'); field('项目 ID', 'projectId');el=ui.task;
     el.createEl('label', { text: '附加提示词' });
-    const request = el.createEl('textarea', { placeholder: '此处填写图片生成提示词，该提示词优先级高于提示词模板中的提示词，并最终根据提示词模板和附加提示词生成最终的提示词。' });
+    const request = el.createEl('textarea');
+    request.placeholder = '此处填写图片生成提示词，该提示词优先级高于提示词模板中的提示词，并最终根据提示词模板和附加提示词生成最终的提示词。';
     request.value = options.prompt; request.onchange = async () => { options.prompt = request.value; await plugin.persist(); };
     el=fold(ui.task,`知识库笔记 · 已选 ${options.notePaths.length} 篇`);
     el.createEl('small', { text: '选中笔记的原文和属性会随本次任务发送给 ChatGPT，作为文案和生图提示词的依据。选择工作流模板会自动选中其规则笔记，通常无需另选；额外笔记用于补充数据或规则。' });
