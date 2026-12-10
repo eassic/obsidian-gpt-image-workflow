@@ -12,5 +12,6 @@ export function readComposerAttachments() {
   }
   const images=Array.from(root.querySelectorAll('img')).filter(e=>visible(e)&&/blob:|data:image|backend-api\/estuary\/content/.test(e.currentSrc||e.src||'')).length;
   const busy=Array.from(root.querySelectorAll('[role="progressbar"],[aria-busy="true"]')).some(visible);
-  return { images, names:[...names], busy };
+  const failed=Array.from(root.querySelectorAll('button,span,div')).some(e=>visible(e)&&!e.closest('[contenteditable="true"]')&&e.children.length===0&&/upload failed|上传失败|无法上传|failed to upload/i.test(e.textContent));
+  return { images, names:[...names], busy, ...(failed?{failed:true}:{}) };
 }

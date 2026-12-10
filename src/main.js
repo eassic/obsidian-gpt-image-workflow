@@ -134,6 +134,25 @@ module.exports = class GptWebBatchImages extends Plugin {
   detectWorkRoot(){if(this.state.projectLayoutEnabled){this.state.workRoot=this.state.projectRoot;return;}const files=this.app.vault.getFiles();const image=files.filter(f=>f.name==='GPT网页版批量生图.base');const text=files.filter(f=>f.name==='GPT网页版批量文案生成.base');const next=image.length===1?image[0].parent.path:text.length===1?text[0].parent.path:this.workRoot();const previous=this.workRoot();if(next!==previous)remapReferences(this.state,previous,next,this.root());this.state.workRoot=next;if(image.length===1)this.state.imageDatabasePath=image[0].path;if(text.length===1)this.state.textDatabasePath=text[0].path;}
   imageDatabasePath(){return this.state.imageDatabasePath||this.workRoot()+'/GPT生图.base';}
   copyDatabasePath(){return this.state.textDatabasePath||this.workRoot()+'/GPT网页版批量文案生成.base';}
+  async pickReferenceFolder() {
+    const { dialog, getCurrentWindow } = require('@electron/remote');
+    const result = await dialog.showOpenDialog(getCurrentWindow(), {
+      title: '选择参考图文件夹',
+      defaultPath: this.state.options.referenceFolder || this.root(),
+      properties: ['openDirectory'],
+    });
+    if (result.canceled || !result.filePaths[0]) return;
+    this.state.options.referenceFolder = result.filePaths[0];
+    this.state.options.referenceInputMode = 'folder';
+    await this.persist(); this.refresh();
+  }
+  async openReferenceFolder() {
+    const folder = this.state.options.referenceFolder;
+    if (!folder?.trim()) throw new Error('请先选择参考图文件夹');
+    if (!(await fs.stat(folder)).isDirectory()) throw new Error('参考图路径不是文件夹');
+    const error = await require('electron').shell.openPath(folder);
+    if (error) throw new Error('无法打开参考图文件夹：' + error);
+  }
   async pickOutputFolder() {
     const { dialog, getCurrentWindow } = require('@electron/remote');
     const result = await dialog.showOpenDialog(getCurrentWindow(), {
@@ -257,7 +276,8 @@ module.exports = class GptWebBatchImages extends Plugin {
   async references(options, reserve = false) {
     if (options.generationMode === 'text-to-image') return [];
     let files = options.referencePaths;
-    if (options.referenceInputMode === 'folder') {
+    if (options.referenceInputMode === 'folder' || (!files.length && options.referenceFolder?.trim())) {
+      options.referenceInputMode = 'folder';
       if (!options.referenceFolder) throw new Error('请选择参考图文件夹');
       files = (await fs.readdir(options.referenceFolder, { withFileTypes: true }))
         .filter(entry => entry.isFile() && /\.(png|jpe?g|webp)$/i.test(entry.name))
@@ -268,7 +288,7 @@ module.exports = class GptWebBatchImages extends Plugin {
     const selection = selectReferences(files, options, this.state.referenceProgress || {});
     if (reserve) {
       this.state.referenceProgress ||= {};
-      this.state.referenceProgress[selection.key] = { next: selection.next };
+      if(selection.mode!=='random')this.state.referenceProgress[selection.key] = { next: selection.next };
       this.state.lastReferenceSelection = { ...selection, at: new Date().toISOString() };
     }
     return selection.files;
@@ -554,7 +574,7 @@ class ImageView extends ItemView {
         choices.forEach(([value, text]) => control.addOption(value, text));
         control.setValue(String(options[key])).onChange(async value => { options[key] = key === 'count' ? Number(value) : value; await plugin.persist(); });
       });
-      else setting.addText(control => control.setValue(String(options[key] || '')).onChange(async value => { options[key] = value; if(key==='outputFolder'){state.preferredOutputFolder=value;if(state.projectLayoutEnabled){state.projectOutputFolders||={};state.projectOutputFolders[options.projectRoot||state.projectRoot]=value;}} await plugin.persist(); }));
+      else setting.addText(control => control.setValue(String(options[key] || '')).onChange(async value => { options[key] = value; if(key==='referenceFolder' && value.trim())options.referenceInputMode='folder'; if(key==='outputFolder'){state.preferredOutputFolder=value;if(state.projectLayoutEnabled){state.projectOutputFolders||={};state.projectOutputFolders[options.projectRoot||state.projectRoot]=value;}} await plugin.persist(); }));
     };
     el=fold(manage,'项目与资产信息（可选）');field('资产标题', 'title'); field('项目 ID', 'projectId');el=ui.task;
     el.createEl('label', { text: '附加提示词（非必填）' });
@@ -584,17 +604,24 @@ class ImageView extends ItemView {
     el=ui.settings;field('生成方式', 'generationMode', [['text-to-image', '文生图'], ['reference-guided', '参考图引导'], ['image-to-image', '图生图']]);
     el=fold(ui.task,'参考图 · '+(options.referenceInputMode==='folder'?'文件夹轮换':options.referencePaths.length+' 张已上传'));
     field('参考图来源', 'referenceInputMode', [['upload', '上传参考图'], ['folder', '参考图文件夹']]);
+    field('参考图选择方式', 'referenceSelectionMode', [['sequential', '按文件名顺序轮换'], ['random', '随机轮换（用完再洗牌）']]);
+    field('参考图形式', 'referenceForm', [['single', '单参考图'], ['composite', '复合参考图（多图融合生成1张）']]);
+    field('每张成品参考图数量', 'referencesPerImage', Array.from({length:9},(_,i)=>[String(i+2),String(i+2)+'张']));
     field('参考图用途', 'referenceRoleMode', [['per-image', '逐张参考图'], ['template-and-style-source', '首张模板 + 其余风格来源']]);
     const uploads = el.createEl('input', { type: 'file' }); uploads.accept = 'image/png,image/jpeg,image/webp'; uploads.multiple = true;
     uploads.onchange = async () => {
       const { webUtils } = require('electron'); const files = Array.from(uploads.files || []);
       options.referencePaths = files.map(file => webUtils?.getPathForFile(file) || file.path);
+      if(options.referencePaths.length)options.referenceInputMode='upload';
       await plugin.persist(); this.render();
     };
     el.createEl('small', { text: options.referencePaths.join('；') || '未上传参考图' });
-    field('参考图文件夹（按文件名排序，按生成数量循环轮换）', 'referenceFolder');
+    field('参考图文件夹（按所选方式取图）', 'referenceFolder');
+    const folderActions=el.createDiv({cls:'gpt-web-actions'});
+    this.action(folderActions,'选择参考图文件夹…',()=>plugin.pickReferenceFolder());
+    this.action(folderActions,'打开参考图文件夹',()=>plugin.openReferenceFolder());
     const lastSelection = state.lastReferenceSelection;
-    if (lastSelection) el.createEl('small', { text: '上次参考图：第 ' + lastSelection.indices.join('、') + ' 张（共 ' + lastSelection.total + ' 张）；下次从第 ' + (lastSelection.next + 1 + Number(lastSelection.pinned)) + ' 张开始。入队即记录，失败不自动重发；用完循环。' });
+    if (lastSelection) el.createEl('small', { text: '上次参考图：第 ' + lastSelection.indices.join('、') + ' 张（共 ' + lastSelection.total + ' 张）；' + (lastSelection.mode==='random'?'本任务随机，用完全部图片再洗牌循环；下个任务重新随机，不改变顺序轮换进度。':'顺序轮换；下次从第 '+(lastSelection.next + 1 + Number(lastSelection.pinned))+' 张开始，用完循环。') + '入队即记录，失败不自动重发。' });
     this.action(el, '清空参考图/文件夹', async () => { options.referencePaths = []; options.referenceFolder = ''; await plugin.persist(); this.render(); });
     const advanced=fold(ui.settings,'高级设置与提示词');el=advanced;field('模型偏好', 'model', [['gpt-image-2', 'gpt-image-2'], ['auto', 'ChatGPT 自动']]);
     el=ui.settings;field('图片比例', 'aspectRatio', ['3:4', '4:3', '9:16', '16:9', '1:1', '2.35:1', 'auto'].map(v => [v, v]));

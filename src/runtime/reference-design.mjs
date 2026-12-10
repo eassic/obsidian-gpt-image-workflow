@@ -1,6 +1,6 @@
 import path from 'node:path';
 export function designAnalysisPrompt(task, previous = []) {
-  return `现在只分析本条消息唯一附件（${path.basename(task.referencePaths[0])}），不要生成图片。历史图片不是当前参考。为图片编号${task.number}制定可执行设计说明。
+  return `现在只分析本条消息的${task.referencePaths.length}张附件（${task.referencePaths.map(p=>path.basename(p)).join("、")}），不要生成图片。每张附件都必须单独观察并说明其贡献，融合各图的结构特征生成一张图，禁止只分析第一张。历史图片不是当前参考。为图片编号${task.number}制定可执行设计说明。
 只输出JSON：{"number":${task.number},"observed":["当前附件可见特征，至少3项"],"preserve":["必须保留的具体结构特征，2到3项"],"innovate":{"background":"具体背景方案","palette":"具体主辅颜色","typography":"具体字体字重方案","table":"具体线条、表头、行底色方案"},"avoid":["不得沿用的历史设计组合"]}。
 保留标题布局、标题块形状、网格风格或比例关系等可辨识特征；创新只能在保留项基础上进行，不能全部推翻。表格字段与行列数以本条独立正文为准，不从参考图或历史任务继承。左右5%安全区优先。不要复制旧文字、旧数据、纸张褶皱或摄影质感。不要泛泛写参考当前图、重新设计、简洁美观，要写实际观察和具体方案。不得把所有图变成蓝色渐变加底部波浪。
 本图正文（只用于确定字段与行列数）：${task.exactText || "以随后提供的独立正文为准"}\n附加提示词（优先于模板和参考图，保留项不得与之冲突）：${task.additionalPrompt || "无"}\n前面编号的设计方案仅用于避免重复，不是本图参考：${JSON.stringify(previous.slice(-3).map(p=>({number:p.number,preserve:p.preserve,innovate:p.innovate})))}`;

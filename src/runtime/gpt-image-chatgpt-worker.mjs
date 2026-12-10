@@ -879,7 +879,7 @@ async function countVisibleAttachmentPreviews(page) {
 }
 
 async function waitForAttachmentAccepted(page, beforeAttachmentCount, expectedCount, timeoutMs, inputKind, expectedFilename) {
-  return waitForAttachment(page,{inputKind,beforeCount:beforeAttachmentCount,expectedCount,timeoutMs,filename:expectedFilename});
+  return waitForAttachment(page,{inputKind,beforeCount:beforeAttachmentCount,expectedCount,timeoutMs,filename:expectedFilename,onRetry:async attempt=>{emit('progress',{text:'附件上传失败，正在重新上传 '+attempt+'/2：'+expectedFilename});}});
 }
 
 async function readVisibleUploadErrors(page) {
@@ -1480,7 +1480,7 @@ async function runBrowserTask(payload) {
       const submitWindow=async done=>{
         state.seen=[...new Set([...(state.seen||[]),...(await getGeneratedImageSources(session.page)).map(i=>i.src)])];
         const window=imageWindow(payload,done);
-        if(window.tasks.length!==1||window.referenceFiles.length>1)throw new Error('逐张执行约束失败：每条消息只能包含1份任务及最多1张参考图');
+        if(window.tasks.length!==1||window.referenceFiles.length>10)throw new Error('逐张执行约束失败：每条消息只能包含1份任务及最多10张参考图');
         if(!state.window||state.window.start!==done||state.window.confirmed)state.window={start:done,referencesAttached:false,design:(state.designPlans||[]).find(p=>p.number===done+1)};
         await save(state);
         if(!state.window.referencesAttached && !state.window.analysisStarted){

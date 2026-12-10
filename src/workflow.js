@@ -21,6 +21,11 @@ function normalizeOptions(raw = {}) {
 }
 
 // Resolve task-specific layout after reading template defaults; never mutate the saved template.
+function referencesPerImage(options) {
+  const m=String(options.prompt||'').match(/(?:使用|用|融合|结合)\s*([2-9二两三四五六七八九十]|10)\s*(?:个模板|张参考图|个参考图)/);
+  const number=m ? (Number(m[1]) || {'二':2,'两':2,'三':3,'四':4,'五':5,'六':6,'七':7,'八':8,'九':9,'十':10}[m[1]]) : 0;
+  return number || (options.referenceForm==='composite'?Math.max(2,Math.min(10,Number(options.referencesPerImage)||2)):1);
+}
 function effectiveOptions(options) {
   const next = { ...options };
   delete next.tableMinColumns; delete next.tableMaxColumns;
@@ -55,7 +60,7 @@ function buildCopyPrompt(options, context) {
     resolveTaskTemplate(options.copyTemplate, options) || '你是图文策划。严格依据用户任务和所选笔记明确给出的业务规则、数据区间及组合方式，生成可直接渲染的图片文案和图片提示词。对于明确要求按区间或枚举组合数据的模板，按其规则填写具体数字，不要擅自改成待核实等占位内容。对于未授权组合、未提供的数据，不自行添加业务事实。',
     options.tableSchema === 'shenzhen-resource-9' && options.tableMinColumns ? `本次表格使用${options.tableMinColumns}到${options.tableMaxColumns}列，覆盖模板原有列数要求。保留序号、区域、行业方向、成立年限、区间，从模板其他字段中选择补充，完整表头与每行列数必须一致。价格仍按模板估值规则，低于10000使用完整数字。` : options.tableSchema === 'shenzhen-resource-9' ? '本模板必须使用固定9列及固定顺序：序号｜区域｜行业方向｜成立年限｜纳税人类型｜票据情况｜银行情况｜异常记录｜区间。每张按指定行数生成完整数据，不含表头。序号从1连续编号。区域使用深圳各区；每格填写明确值，区间金额低于10000时用完整整数、不带单位，例如3500-4000；达到10000可用W，例如1W-2W；跨万元写8000-1W。副标题始终用不带单位的完整数字。禁止改回公司名称、注册资金、转让价等旧5列，禁止增删或随机交换列。底部不放优势、卖点、标签、宣传短句或横幅，不预留优势区；将空间用于更多资源行。' : options.requireConcreteTableData ? '本次是按用户给定规则组合数据的资源表格模板。必须给每一行填写具体的地区、公司名称、年限、注册资金和转让价，价格遵守地区区间，注册资金使用模板枚举，年限有具体数字。禁止输出待核实、待确认、待补充、未知、待定、未提供、仅供参考、非已核验在售资源、行业类型示例等占位或声明。底部严格只放模板规定的2到3个优势短句。笔记中的来源、维护说明和数据性质说明不属于图片正文，不要渲染。' : '',
     options.tableSchema==='shenzhen-resource-9'?'每张资源表必须有'+(options.tableMinRows||15)+'到'+(options.tableMaxRows||20)+'行，优先使用上限行数。不同图片使用不同完整数据，不得重复整张表或大段复用其他图片的行。':'',
-    options.generationMode && options.generationMode !== 'text-to-image' && options.countMode !== 'source-minus-template' ? '本阶段没有参考图，不要臆测视觉风格。图片提示词仅写文字清晰、完整字段、安全区等内容约束，不指定配色、标题字形、副标题容器、背景或装饰。生图阶段结合当前唯一附件重新设计这些视觉特征，不复刻附件。' : '每个图片提示词独立描述标题对齐与字形、副标题形状、背景与外框、表头网格、行底纹五个维度；不同编号至少三个非颜色维度不同，不能只换主色与标题。禁止每张都使用胶囊副标题加底部波浪的组合。有参考图时，这些策划仅为补充，实际版式以当前编号参考图为准，不要求整批同风格。保持文字清晰，禁止仿真拍摄。',
+    options.generationMode && options.generationMode !== 'text-to-image' && options.countMode !== 'source-minus-template' ? '本阶段没有参考图，不要臆测视觉风格。图片提示词仅写文字清晰、完整字段、安全区等内容约束，不指定配色、标题字形、副标题容器、背景或装饰。生图阶段结合当前附件组重新设计这些视觉特征，不复刻附件。' : '每个图片提示词独立描述标题对齐与字形、副标题形状、背景与外框、表头网格、行底纹五个维度；不同编号至少三个非颜色维度不同，不能只换主色与标题。禁止每张都使用胶囊副标题加底部波浪的组合。有参考图时，这些策划仅为补充，实际版式以当前编号参考图为准，不要求整批同风格。保持文字清晰，禁止仿真拍摄。',
     options.tableSchema === 'shenzhen-resource-9' ? '本资源表标题统一使用“行业名＋公司资源表”，如科技公司资源表、贸易公司资源表。JSON标题和正文第一行一致，禁止继续使用“行业名＋公司转让”作为图片标题；副标题也不复述旧标题。' : '',
     '副标题统一写具体起步价格，格式为“地区+纯数字+起”，多个实际地区用“｜”分隔，例如深圳3000起｜广州1600起（仅为格式，不照抄金额）。只使用当前表格实际地区与最低价格；W或万乘10000、K乘1000换算成完整数字。副标题不出现元、块、万、W、K、￥等单位或货币符号，不写区域覆盖、年限、类型等抽象描述。不虚构表格中不存在的城市。相同真实价格允许重复，不为避重编造数字。成品禁止示例、样例、演示等字样。',
     '只输出 JSON：{"文案列表":[{"标题":"string","正文文案":"string","图片提示词":"string"}]}。',
@@ -164,7 +169,7 @@ function buildImagePrompt(options, items, referenceCount) {
     `Output ${items.length} separate standalone PNG image files. Do not merge them into a collage, grid or long image.`,
     `图片比例：${options.aspectRatio}；尺寸偏好：${options.size || '自动（按比例）'}；质量偏好：${options.quality}。`,
     `模型偏好：${options.model}（网页实际模型由 ChatGPT 决定）。`,
-    referenceCount ? '本条消息只附有一张当前参考图，保留该图可辨识的结构特征，再创新背景与配色；忽略本会话历史参考图和历史成品。文字及公司资源数据只使用本条消息的独立正文，不复制参考图旧文字。' : '本条消息没有参考图，请仅按当前独立正文和视觉要求从零生成一张图片；忽略历史图片和历史资源数据。',
+    referenceCount > 1 ? `本条消息附有${referenceCount}张当前参考图，必须分别观察每张并融合其不同结构特征生成一张原创图片，不拼图，不忽略第二张及后续附件；只使用当前独立正文，历史附件不参与。` : referenceCount ? '本条消息只附有一张当前参考图，保留该图可辨识的结构特征，再创新背景与配色；忽略本会话历史参考图和历史成品。文字及公司资源数据只使用本条消息的独立正文，不复制参考图旧文字。' : '本条消息没有参考图，请仅按当前独立正文和视觉要求从零生成一张图片；忽略历史图片和历史资源数据。',
     '成品不得出现示例、样例、演示或组合示例字样。副标题严格采用当前独立文案，不沿用历史图片副标题。',
     '当前只生成这一张独立PNG，不生成其他编号、不拼图。生成后结束本次回复，等待脚本下载核验后发送下一张任务；后续任务继续使用本会话。',
     referenceCount ? '当前附件结构优先：按本轮设计说明保留2到3个具体结构特征，在此基础上创新背景、配色、字体、线条和装饰；不要把参考图特征全部推翻，也不能照搬历史成品。' : '批内视觉多样性为强制要求：每张必须使用不同的背景方案，不得只换标题或只改主色。可选：冷白网格、米白细纹、深色渐变、浅色几何分区、柔和双色渐变、低对比抽象曲线、细点阵、双色块拼接。表格仍为清晰数字平面设计，不模拟纸张或拍摄场景；文字下方保持高对比纯净底色。标题区、行条纹和价格高亮也应轮换组合。',
@@ -199,4 +204,4 @@ function resolveOutputFolder(vaultRoot, outputFolder) {
   return path.resolve(vaultRoot, outputFolder);
 }
 
-module.exports = { resolveTaskTemplate, effectiveOptions, additionalInstructions, defaults, normalizeOptions, buildCopyPrompt, parseCopyItems, buildImagePrompt, stripPngMetadata, scheduleDue, resolveOutputFolder, taskFolderName, imageFileStem };
+module.exports = { referencesPerImage, resolveTaskTemplate, effectiveOptions, additionalInstructions, defaults, normalizeOptions, buildCopyPrompt, parseCopyItems, buildImagePrompt, stripPngMetadata, scheduleDue, resolveOutputFolder, taskFolderName, imageFileStem };
