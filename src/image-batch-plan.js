@@ -12,7 +12,7 @@ function createImageTasks(options, items, references) {
       "不套用上一张的标题容器、表格处理和装饰组合。不默认使用蓝色渐变、胶囊副标题或底部波浪。不要使用文案策划阶段未观察参考图时预设的配色或布局。",
       "固定字段、行数、当前正文、安全区和禁用内容优先；参考图仅提供视觉，旧数据全部替换。",
     ].join("\n") } : item;
-    return { additionalPrompt: options.prompt || "", number: index + 1, title: item.title, exactText: item.exactText, referencePaths: referencePaths.filter(Boolean), prompt: buildImagePrompt({ ...options, count: 1, visualSeed: (Number(options.visualSeed) || 0) + index }, [renderItem], referencePaths.length).replace("【图片 1】", "【图片 " + (index + 1) + "】") };
+    return { designVariables: options.designPlans?.[index], additionalPrompt: options.prompt || "", number: index + 1, title: item.title, exactText: item.exactText, referencePaths: referencePaths.filter(Boolean), prompt: require("./design-variables").designVariableInstruction(options.designPlans?.[index]) + buildImagePrompt({ ...options, count: 1, visualSeed: (Number(options.visualSeed) || 0) + index }, [renderItem], referencePaths.length).replace("【图片 1】", "【图片 " + (index + 1) + "】") };
   });
 }
 function planImageRounds(imageTasks) {

@@ -21,6 +21,8 @@ const { fields: databaseFields, readFields, renderNote, renderDatabase, applyLiv
 
 module.exports = class GptWebBatchImages extends Plugin {
   async onload() {
+    this.designCatalog={};this.designFeatures={};
+    this.app.workspace.onLayoutReady(()=>{void this.loadDesignCatalog().then(()=>this.refresh()).catch(e=>new Notice(e.message,10000));});
     const style = document.createElement("style");
     style.id = "gpt-web-batch-images-dashboard-style";
     style.textContent = typeof __GPT_DASHBOARD_CSS__ === "string" ? __GPT_DASHBOARD_CSS__ : "";
@@ -118,6 +120,7 @@ module.exports = class GptWebBatchImages extends Plugin {
   refresh() { for(const type of [VIEW,TEXT_VIEW])this.app.workspace.getLeavesOfType(type).forEach(leaf => { if (typeof leaf.view.render === 'function') leaf.view.render(); }); }
   refreshQueue() { for(const type of [VIEW,TEXT_VIEW])for(const leaf of this.app.workspace.getLeavesOfType(type)){const el=leaf.view.contentEl?.querySelector('.gpt-queue-card');if(el){el.empty();el.createEl('h3',{text:'共享队列'});renderSharedQueue(leaf.view,el);}} }
   async open(mode = 'image') {
+    if(!Object.keys(this.designCatalog||{}).length)await this.loadDesignCatalog();
     this.state.panelMode=mode;
     let leaf = this.app.workspace.getLeavesOfType(VIEW)[0];
     if (!leaf) { leaf = this.app.workspace.getLeaf('tab'); await leaf.setViewState({ type: VIEW, active: true }); }
@@ -134,6 +137,10 @@ module.exports = class GptWebBatchImages extends Plugin {
   detectWorkRoot(){if(this.state.projectLayoutEnabled){this.state.workRoot=this.state.projectRoot;return;}const files=this.app.vault.getFiles();const image=files.filter(f=>f.name==='GPT网页版批量生图.base');const text=files.filter(f=>f.name==='GPT网页版批量文案生成.base');const next=image.length===1?image[0].parent.path:text.length===1?text[0].parent.path:this.workRoot();const previous=this.workRoot();if(next!==previous)remapReferences(this.state,previous,next,this.root());this.state.workRoot=next;if(image.length===1)this.state.imageDatabasePath=image[0].path;if(text.length===1)this.state.textDatabasePath=text[0].path;}
   imageDatabasePath(){return this.state.imageDatabasePath||this.workRoot()+'/GPT生图.base';}
   copyDatabasePath(){return this.state.textDatabasePath||this.workRoot()+'/GPT网页版批量文案生成.base';}
+  async loadDesignCatalog() {
+    const design=await require('./design-variables').loadDesignSource(this.app.vault);
+    this.designCatalog=design.catalog;this.designFeatures=design.features;this.designSource=design.source;
+  }
   async pickReferenceFolder() {
     const { dialog, getCurrentWindow } = require('@electron/remote');
     const result = await dialog.showOpenDialog(getCurrentWindow(), {
@@ -299,6 +306,10 @@ module.exports = class GptWebBatchImages extends Plugin {
   }
   async enqueue(raw, source = '手动') {
     const options = await this.liveOptions(raw);
+    if([options.designChoices,...(options.designScope==='per-image'?Object.values(options.imageDesignChoices||{}):[])].some(c=>Object.values(c||{}).some(v=>v!=='template'))){
+      const design=await require('./design-variables').loadDesignSource(this.app.vault);
+      options.designCatalog=design.catalog;options.designFeatures=design.features;
+    }
     options.visualSeed = Math.floor(Math.random() * 10);
     if (!options.prompt.trim() && !options.notePaths.length) throw new Error('请填写任务要求或选择笔记');
     await this.checkRuntime();
@@ -307,6 +318,7 @@ module.exports = class GptWebBatchImages extends Plugin {
       if (references.length < 2) throw new Error('本模板需要首张模板图和至少一张图文来源图');
       options.count = references.length - 1;
     }
+    if(options.designCatalog)options.designPlans=require('./design-variables').createDesignPlans(options);
     this.state.queue.push({ id: randomUUID(), title: options.title || `图文-${new Date().toLocaleString()}`,
       status: 'queued', source, options, context, references, referenceSelection: options.generationMode === 'text-to-image' ? null : this.state.lastReferenceSelection, createdAt: new Date().toISOString() });
     this.paused = false;
@@ -394,6 +406,7 @@ module.exports = class GptWebBatchImages extends Plugin {
         await fs.writeFile(path.join(absolute,'copy-repair-'+number+'-'+attempt+'-response.txt'),result.copyResponse,'utf8');return result.copyResponse;
       },async text=>fs.writeFile(path.join(absolute,'copy-response.txt'),text,'utf8'));
       const imageTasks=createImageTasks(job.options,items,job.references);
+      await fs.writeFile(path.join(absolute,'design-variables.json'),JSON.stringify(job.options.designPlans||[],null,2),'utf8');
       const rounds=planImageRounds(imageTasks);
       for(const round of rounds)await fs.writeFile(path.join(absolute,'image-round-'+String(round.round).padStart(2,'0')+'-prompt.txt'),'请使用图像生成工具生成 '+round.tasks.length+' 个独立PNG图片文件，每次1张，分'+round.tasks.length+'次生成。\n\n'+round.prompt,'utf8');
       await fs.writeFile(path.join(absolute,'generation-plan.json'),JSON.stringify({maxPerRound:1,total:items.length,rounds:rounds.map(r=>({round:r.round,images:r.tasks.map(t=>t.number),referenceFiles:r.referenceFiles,promptFile:'image-round-'+String(r.round).padStart(2,'0')+'-prompt.txt'}))},null,2),'utf8');
@@ -572,7 +585,7 @@ class ImageView extends ItemView {
       const setting = new Setting(el).setName(label);
       if (choices) setting.addDropdown(control => {
         choices.forEach(([value, text]) => control.addOption(value, text));
-        control.setValue(String(options[key])).onChange(async value => { options[key] = key === 'count' ? Number(value) : value; await plugin.persist(); });
+        control.setValue(String(options[key])).onChange(async value => { options[key] = key === 'count' ? Number(value) : value; await plugin.persist(); if(key==='count')this.render(); });
       });
       else setting.addText(control => control.setValue(String(options[key] || '')).onChange(async value => { options[key] = value; if(key==='referenceFolder' && value.trim())options.referenceInputMode='folder'; if(key==='outputFolder'){state.preferredOutputFolder=value;if(state.projectLayoutEnabled){state.projectOutputFolders||={};state.projectOutputFolders[options.projectRoot||state.projectRoot]=value;}} await plugin.persist(); }));
     };
@@ -623,6 +636,30 @@ class ImageView extends ItemView {
     const lastSelection = state.lastReferenceSelection;
     if (lastSelection) el.createEl('small', { text: '上次参考图：第 ' + lastSelection.indices.join('、') + ' 张（共 ' + lastSelection.total + ' 张）；' + (lastSelection.mode==='random'?'本任务随机，用完全部图片再洗牌循环；下个任务重新随机，不改变顺序轮换进度。':'顺序轮换；下次从第 '+(lastSelection.next + 1 + Number(lastSelection.pinned))+' 张开始，用完循环。') + '入队即记录，失败不自动重发。' });
     this.action(el, '清空参考图/文件夹', async () => { options.referencePaths = []; options.referenceFolder = ''; await plugin.persist(); this.render(); });
+    const designs=fold(ui.settings,'设计变量 · 指定或随机');designs.open=true;
+    designs.createEl('small',{text:'来源：'+(plugin.designSource==='插件内置默认风格库'||!plugin.designSource?'内置风格库':'风格MD文档')+'；MD优先。每张独立随机，重试沿用；附加提示词优先。'});
+    new Setting(designs).setName('设计配置方式').addDropdown(c=>c.addOption('batch','整批统一配置').addOption('per-image','逐张独立配置').setValue(options.designScope||'batch').onChange(async v=>{options.designScope=v;await plugin.persist();this.render();}));
+    let designChoices=options.designChoices||{};
+    if(options.designScope==='per-image'){
+      const index=Math.max(0,Math.min((options.count||1)-1,Number(state.designEditingIndex)||0));state.designEditingIndex=index;
+      options.imageDesignChoices||={};options.imageDesignChoices[index]||={};designChoices=options.imageDesignChoices[index];
+      new Setting(designs).setName('正在配置的图片').addDropdown(c=>{for(let i=0;i<(options.count||1);i++)c.addOption(String(i),'第'+(i+1)+'张');c.setValue(String(index)).onChange(async v=>{state.designEditingIndex=Number(v);await plugin.persist();this.render();});});
+      designs.createEl('small',{text:'当前仅编辑第'+(index+1)+'张；未指定的变量继承整批配置。每张最终方案按图片编号保存，重试不改变。'});
+      this.action(designs,'本张全部随机',async()=>{options.imageDesignChoices[index]=Object.fromEntries(Object.keys(plugin.designCatalog||{}).map(k=>[k,'random']));await plugin.persist();this.render();});
+      this.action(designs,'本张继承整批',async()=>{options.imageDesignChoices[index]={};await plugin.persist();this.render();});
+    }
+    this.action(designs,'全部随机',async()=>{options.designChoices=Object.fromEntries(Object.keys(plugin.designCatalog||{}).map(k=>[k,'random']));await plugin.persist();this.render();});
+    this.action(designs,'全部沿用模板',async()=>{options.designChoices={};await plugin.persist();this.render();});
+    if(!Object.keys(plugin.designCatalog||{}).length)designs.createEl('small',{text:'设计变量尚未加载或来源文档格式有误，请检查来源文档并重新打开插件。'});
+    for(const [key,values] of Object.entries(plugin.designCatalog||{})){
+      const row=new Setting(designs).setName(key+'（'+values.length+'种）');
+      row.addDropdown(c=>{
+      if(options.designScope==='per-image')c.addOption('inherit','继承整批配置');c.addOption('template','沿用模板 / 参考图');c.addOption('random','随机');for(const value of values)c.addOption(value,value);
+      c.setValue(designChoices[key]||(options.designScope==='per-image'?'inherit':'template')).onChange(async value=>{if(options.designScope==='per-image'){if(value==='inherit')delete designChoices[key];else designChoices[key]=value;}else{options.designChoices||={};options.designChoices[key]=value;}await plugin.persist();this.render();});
+    });
+      const chosen=designChoices[key]||(options.designScope==='per-image'?(options.designChoices?.[key]||'template'):'template');
+      row.setDesc('当前：'+(chosen==='template'?'沿用模板 / 参考图':chosen==='random'?'每张成品独立随机':chosen)+(key==='基础设计风格'&&plugin.designFeatures?.[chosen]?' · '+plugin.designFeatures[chosen]:''));
+    }
     const advanced=fold(ui.settings,'高级设置与提示词');el=advanced;field('模型偏好', 'model', [['gpt-image-2', 'gpt-image-2'], ['auto', 'ChatGPT 自动']]);
     el=ui.settings;field('图片比例', 'aspectRatio', ['3:4', '4:3', '9:16', '16:9', '1:1', '2.35:1', 'auto'].map(v => [v, v]));
     field('图片尺寸偏好', 'size', [['', '自动（按比例）'], ['1024x1024', '1024 × 1024'], ['1024x1536', '1024 × 1536'], ['1536x1024', '1536 × 1024']]);
